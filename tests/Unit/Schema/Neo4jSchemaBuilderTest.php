@@ -60,6 +60,19 @@ final class Neo4jSchemaBuilderTest extends TestCase
         ], $this->statements);
     }
 
+    public function testNodeVectorIndexNameMatchesWhereVectorSimilarToConvention(): void
+    {
+        $this->connection()->getSchemaBuilder()->node('Document', function ($node): void {
+            $node->vector('embedding', 1536);
+        });
+
+        self::assertCount(1, $this->statements);
+        self::assertStringContainsString('CREATE VECTOR INDEX document_embedding IF NOT EXISTS', $this->statements[0]);
+        self::assertStringContainsString('FOR (n:Document)', $this->statements[0]);
+        self::assertStringContainsString('n.embedding', $this->statements[0]);
+        self::assertStringNotContainsString('document_embedding_vector', $this->statements[0]);
+    }
+
     public function testCreateWithoutSchemaObjectsIsRejected(): void
     {
         $this->expectException(InvalidArgumentException::class);

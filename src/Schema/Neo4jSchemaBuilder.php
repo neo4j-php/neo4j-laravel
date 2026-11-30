@@ -12,6 +12,7 @@ use Neo4j\Neo4jLaravel\Exceptions\DestructiveSchemaOperationException;
 use Neo4j\Neo4jLaravel\Neo4jConnection;
 use Neo4j\Neo4jLaravel\Neo4jProcessor;
 use Neo4j\Neo4jLaravel\Neo4jSchemaGrammar;
+use Neo4j\Neo4jLaravel\Support\Neo4jSchemaNames;
 use RuntimeException;
 use Throwable;
 
@@ -628,13 +629,12 @@ class Neo4jSchemaBuilder extends Builder
      */
     private function defaultSchemaName(string $owner, array $properties, string $kind): string
     {
-        $suffix = match ($kind) {
-            'unique' => 'unique',
-            'vector' => 'vector',
-            default => 'index',
+        return match ($kind) {
+            'unique' => Neo4jSchemaNames::constraint($owner, $properties, 'unique'),
+            // Align with whereVectorSimilarTo() — `{label}_{property}`, not `*_vector`.
+            'vector' => Neo4jSchemaNames::vectorIndex($owner, $properties[0] ?? 'embedding'),
+            default => Neo4jSchemaNames::index($owner, $properties),
         };
-
-        return strtolower($owner.'_'.implode('_', $properties).'_'.$suffix);
     }
 
     private function grammar(): Neo4jSchemaGrammar

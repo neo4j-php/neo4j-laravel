@@ -1,0 +1,40 @@
+<?php
+
+namespace {{ namespace }};
+
+use Neo4j\Neo4jLaravel\Neo4jModel;
+use Neo4j\Neo4jLaravel\Support\Neo4jSchemaNames;
+
+/**
+ * Neo4j node model. Label defaults to the Studly class basename ({{ class }}).
+ *
+ * Recommended schema (graph-native migration):
+ *   Schema::connection('neo4j')->node({{ class }}::schemaLabel(), function ($node) {
+ *       $node->unique('id');              // Eloquent UUID PK
+ *       $node->vector('embedding', 1536); // index name = {{ class }}::vectorIndexName()
+ *   });
+ *
+ * Query with matching index:
+ *   {{ class }}::query()->whereVectorSimilarTo('embedding', $vector)->limit(10)->get();
+ */
+class {{ class }} extends Neo4jModel
+{
+    protected $guarded = [];
+
+    /**
+     * Optional: store float[] embeddings on this property for vector search.
+     *
+     * @var list<string>
+     */
+    // protected $casts = ['embedding' => 'array'];
+
+    public static function schemaLabel(): string
+    {
+        return Neo4jSchemaNames::labelFor(static::class);
+    }
+
+    public static function vectorIndexName(string $property = 'embedding'): string
+    {
+        return Neo4jSchemaNames::vectorIndex(static::schemaLabel(), $property);
+    }
+}

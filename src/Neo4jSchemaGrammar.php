@@ -7,6 +7,7 @@ use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Database\Schema\Grammars\Grammar;
 use Illuminate\Support\Fluent;
 use InvalidArgumentException;
+use Neo4j\Neo4jLaravel\Support\Neo4jSchemaNames;
 use ReflectionClass;
 
 /**
@@ -680,8 +681,7 @@ CYPHER,
      */
     private function constraintName(string $label, array $properties, string $type): string
     {
-        $name = strtolower($label.'_'.implode('_', $properties).'_'.$type);
-        $name = str_replace(['-', '.'], '_', $name);
+        $name = Neo4jSchemaNames::constraint($label, $properties, $type);
         $this->assertIdentifier($name);
 
         return $name;
