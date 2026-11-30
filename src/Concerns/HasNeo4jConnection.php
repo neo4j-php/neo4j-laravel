@@ -6,6 +6,7 @@ use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Str;
 use Neo4j\Neo4jLaravel\Relations\MatchRelationship;
+use Neo4j\Neo4jLaravel\Support\Neo4jSchemaNames;
 
 /**
  * Configure a standard Eloquent model for Neo4j node persistence.
@@ -143,5 +144,22 @@ trait HasNeo4jConnection
     public function setLabel(string $label): static
     {
         return $this->setTable($label);
+    }
+
+    /**
+     * Node label used for Schema::node() / whereVectorSimilarTo() conventions.
+     */
+    public static function schemaLabel(): string
+    {
+        return Neo4jSchemaNames::labelFor(static::class);
+    }
+
+    /**
+     * Default vector index name for this model label + property
+     * (matches Schema::node()->vector() and whereVectorSimilarTo()).
+     */
+    public static function vectorIndexName(string $property = 'embedding'): string
+    {
+        return Neo4jSchemaNames::vectorIndex(static::schemaLabel(), $property);
     }
 }

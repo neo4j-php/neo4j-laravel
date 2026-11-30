@@ -50,7 +50,8 @@
   "minimum-stability": "dev",
   "prefer-stable": true,
   "suggest": {
-    "barryvdh/laravel-debugbar": "Shows Neo4j Cypher in Debugbar's Queries tab via QueryExecuted (^3 or ^4; v4 is fruitcake/laravel-debugbar)"
+    "barryvdh/laravel-debugbar": "Shows Neo4j Cypher in Debugbar's Queries tab via QueryExecuted (^3 or ^4; v4 is fruitcake/laravel-debugbar)",
+    "laravel/ai": "Optional: registers Stringable::toEmbeddings for text queries in whereVectorSimilarTo() / SimilaritySearch-style flows"
   },
   "config": {
     "allow-plugins": {

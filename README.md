@@ -62,7 +62,7 @@ You can always talk to Neo4j with [`laudis/neo4j-php-client`](https://github.com
 | Raw Cypher | `select()`, `statement()`, `insert()`, `update()`, `delete()` with named parameters |
 | Query builder | `DB::connection('neo4j')->table('Person')->where(...)->get()` compiles to Cypher |
 | Bulk upsert | `table(...)->upsert(...)` as a single `UNWIND` + `MERGE` statement |
-| Vector search | `createVectorIndex()`, `whereVectorSimilarTo()`, optional `useVectorIndex()` |
+| Vector search | `createVectorIndex()` / `node()->vector()`, `whereVectorSimilarTo()`, optional `useVectorIndex()`; shared names via `Neo4jSchemaNames` |
 
 ### Graph relationships
 
@@ -549,14 +549,24 @@ Container-resolved `ClientInterface`, `DriverInterface`, and `SessionInterface` 
 
 ### Vector search
 
-Requires a Neo4j vector index on the property you query:
+Requires a Neo4j vector index on the property you query. Prefer creating it via migrations so the name matches `whereVectorSimilarTo()`:
 
 ```php
-use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use App\Models\Document; // extends Neo4jModel
+use Neo4j\Neo4jLaravel\Support\Neo4jSchemaNames;
 
-$connection = DB::connection('neo4j');
-$connection->createVectorIndex('document_embedding', 'Document', 'embedding', 3);
+// Migration (up): default index name = document_embedding
+Schema::connection('neo4j')->node(Document::schemaLabel(), function ($node) {
+    $node->unique('id');
+    $node->vector('embedding', 1536); // cosine; pass 'euclidean' as 3rd arg if needed
+});
+
+// Same name helpers (optional explicit create):
+// DB::connection('neo4j')->createVectorIndex(
+//     Neo4jSchemaNames::vectorIndex('Document', 'embedding'), // or Document::vectorIndexName()
+//     'Document', 'embedding', 1536
+// );
 
 Document::query()
     ->whereVectorSimilarTo('embedding', [1.0, 0.0, 0.0], minSimilarity: 0.9)
@@ -564,7 +574,9 @@ Document::query()
     ->get();
 ```
 
-The search vector can be a float array, a Laravel `Collection`, any `Arrayable`, or a Neo4j list. Passing a **string** embeds the text through Laravel's `Stringable::toEmbeddings` macro, which `laravel/ai` registers. Without that macro, string input throws an `InvalidArgumentException`; this package does not call an embedding provider itself.
+Index naming convention (shared by migrations and queries): `{label}_{property}` in lowercase — e.g. `Document` + `embedding` → `document_embedding`. Override with the 4th arg to `vector()` or `useVectorIndex('custom_name')` on the query.
+
+The search vector can be a float array, a Laravel `Collection`, any `Arrayable`, or a Neo4j list. Passing a **string** embeds the text through Laravel's `Stringable::toEmbeddings` macro, which `laravel/ai` registers. Without that macro, string input throws an `InvalidArgumentException`; this package does not depend on `laravel/ai` and does not call an embedding provider itself.
 
 `minSimilarity` is compared with the Neo4j vector score. For cosine indexes that score is `(1 + cosine) / 2`, so orthogonal vectors score `0.5`, identical vectors score `1.0`, and `minSimilarity: 0.6` is the default.
 
@@ -575,6 +587,8 @@ Limits:
 - `limit(0)` returns no rows, as in Laravel's SQL builder.
 
 Filters are applied before scoring, so `where('active', true)` never misses matches because the index returned only inactive neighbours. Filtered and unlimited searches score each node with `vector.similarity.cosine()` (exact, but a scan over the label). If your index uses euclidean similarity, call `useVectorSimilarityFunction('euclidean')` so those searches score the same way the index does.
+
+Laravel AI’s `SimilaritySearch::usingModel()`-style flow is the same query steps: scope → soft-delete aware model query → `whereVectorSimilarTo` with a string (via `toEmbeddings`) or embedding array → `limit`. See `tests/Integration/Neo4jVectorSimilaritySearchTest.php`.
 
 ---
 
@@ -608,7 +622,7 @@ return new class extends Migration
         Schema::connection('neo4j')->node('Person', function ($node) {
             $node->unique('email');       // person_email_unique
             $node->index('name');         // person_name_index
-            // $node->vector('embedding', 1536); // optional vector index
+            // $node->vector('embedding', 1536); // person_embedding (matches whereVectorSimilarTo)
         });
 
         Schema::connection('neo4j')->node('Movie', function ($node) {
@@ -630,7 +644,34 @@ return new class extends Migration
 };
 ```
 
-Default schema object names are `{owner}_{properties}_{unique|index|vector}` in lowercase. Pass an explicit second argument to `unique()` / `index()` / `vector()` to override.
+Default schema object names (via `Neo4jSchemaNames`):
+
+| Kind | Pattern | Example |
+| --- | --- | --- |
+| Unique / primary | `{owner}_{properties}_{unique\|primary}` | `person_email_unique` |
+| Range / rel index | `{owner}_{properties}_index` | `person_name_index` |
+| Vector | `{owner}_{property}` (same as `whereVectorSimilarTo`) | `document_embedding` |
+
+Pass an explicit name argument to `unique()` / `index()` / `vector()` to override.
+
+### Eloquent + embeddings (conventions)
+
+| Concern | Recommended pattern |
+| --- | --- |
+| Model label | Class basename Studly (`Document`), or `$table` / `setLabel()` |
+| Eloquent PK | UUID `id` (auto on create) + `unique('id')` in schema |
+| Natural keys | `unique('email')` etc. |
+| FK-style joins | `index('user_id')` on the property used in `whereColumn` joins |
+| Embeddings | `vector('embedding', $dimensions)` + store float array on the model |
+| Query | `Model::query()->whereVectorSimilarTo('embedding', …)` — index name = `Model::vectorIndexName()` |
+
+Publish optional stubs:
+
+```bash
+php artisan vendor:publish --tag=neo4j-laravel-stubs
+# → stubs/neo4j-laravel/neo4j-model.stub
+# → stubs/neo4j-laravel/neo4j-graph-migration.stub
+```
 
 ### SQL-style Schema::create (Phase 1)
 
