@@ -260,6 +260,45 @@ final class Neo4jSchemaBuilderTest extends TestCase
         self::assertSame([], $this->statements);
     }
 
+    public function testNodeAppliesTablePrefixConsistently(): void
+    {
+        $builder = $this->connection(tablePrefix: 'app_')->getSchemaBuilder();
+        self::assertInstanceOf(Neo4jSchemaBuilder::class, $builder);
+
+        $builder->node('Person', function ($node): void {
+            $node->unique('email');
+            $node->index('name');
+        });
+
+        self::assertSame([
+            'CREATE CONSTRAINT app_person_email_unique IF NOT EXISTS FOR (n:app_Person) REQUIRE n.email IS UNIQUE',
+            'CREATE INDEX app_person_name_index IF NOT EXISTS FOR (n:app_Person) ON (n.name)',
+        ], $this->statements);
+    }
+
+    public function testRelationshipAppliesTablePrefixConsistently(): void
+    {
+        $this->connection(tablePrefix: 'app_')->getSchemaBuilder()->relationship('ACTED_IN', function ($relationship): void {
+            $relationship->index('role');
+        });
+
+        self::assertSame([
+            'CREATE INDEX app_acted_in_role_index IF NOT EXISTS FOR ()-[r:app_ACTED_IN]-() ON (r.role)',
+        ], $this->statements);
+    }
+
+    public function testCreateDatabaseDoesNotRewriteUnrelatedErrors(): void
+    {
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('Permission denied on Enterprise Edition multi-database cluster');
+
+        $builder = $this->connection(
+            writeException: new RuntimeException('Permission denied on Enterprise Edition multi-database cluster')
+        )->getSchemaBuilder();
+
+        $builder->createDatabase('analytics');
+    }
+
     public function testGetForeignKeysReturnsEmptyList(): void
     {
         self::assertSame([], $this->connection()->getSchemaBuilder()->getForeignKeys('User'));
@@ -268,7 +307,11 @@ final class Neo4jSchemaBuilderTest extends TestCase
     /**
      * @param  (callable(string): SummarizedResult)|null  $readHandler
      */
-    private function connection(?callable $readHandler = null, ?Throwable $writeException = null): Neo4jConnection
+    private function connection(
+        ?callable $readHandler = null,
+        ?Throwable $writeException = null,
+        string $tablePrefix = '',
+    ): Neo4jConnection
     {
         $this->statements = [];
         $this->reads = [];
@@ -314,7 +357,7 @@ final class Neo4jSchemaBuilderTest extends TestCase
             static fn (callable $handler): mixed => $handler($tx)
         );
 
-        $connection = new Neo4jConnection($client, 'neo4j', '', [
+        $connection = new Neo4jConnection($client, 'neo4j', $tablePrefix, [
             'name' => 'neo4j',
             'driver' => 'neo4j',
         ]);

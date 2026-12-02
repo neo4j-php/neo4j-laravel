@@ -457,13 +457,10 @@ class Neo4jSchemaBuilder extends Builder
             }
 
             if (
-                str_contains($haystack, 'unsupportedadministration')
-                || str_contains($haystack, 'unsupported administration')
-                || str_contains($haystack, 'enterprise edition')
+                str_contains($haystack, 'unsupportedadministrationcommand')
+                || str_contains($haystack, 'unsupported administration command')
                 || (str_contains($haystack, 'create database') && str_contains($haystack, 'not supported'))
                 || (str_contains($haystack, 'drop database') && str_contains($haystack, 'not supported'))
-                || str_contains($haystack, 'multi-database')
-                || str_contains($haystack, 'multidatabase')
             ) {
                 return true;
             }
@@ -528,7 +525,7 @@ class Neo4jSchemaBuilder extends Builder
     private function buildNode(Neo4jNodeBlueprint $blueprint): void
     {
         $grammar = $this->grammar();
-        $label = $blueprint->getLabel();
+        $label = $this->connection->getTablePrefix().$blueprint->getLabel();
 
         foreach ($blueprint->getCommands() as $command) {
             $properties = $command['properties'];
@@ -554,7 +551,7 @@ class Neo4jSchemaBuilder extends Builder
     private function buildRelationship(Neo4jRelationshipBlueprint $blueprint): void
     {
         $grammar = $this->grammar();
-        $type = $blueprint->getType();
+        $type = $this->connection->getTablePrefix().$blueprint->getType();
 
         foreach ($blueprint->getCommands() as $command) {
             $properties = $command['properties'];
