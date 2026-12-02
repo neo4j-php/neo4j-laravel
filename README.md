@@ -654,6 +654,32 @@ Default schema object names (via `Neo4jSchemaNames`):
 
 Pass an explicit name argument to `unique()` / `index()` / `vector()` to override.
 
+#### Upgrading: vector index names
+
+Migrations created with the earlier default (`{owner}_{property}_vector`, for example `document_embedding_vector`) produced vector index names that `whereVectorSimilarTo()` does not look for. The default is now `{owner}_{property}` (`document_embedding`).
+
+Existing indexes are not renamed automatically, and Neo4j has no command to rename an index. If you created vector indexes with the old default, do one of the following:
+
+- **Keep the old name** and point queries at it:
+
+  ```php
+  Document::query()
+      ->useVectorIndex('document_embedding_vector')
+      ->whereVectorSimilarTo('embedding', $vector)
+      ->limit(10)
+      ->get();
+  ```
+
+- **Rebuild the index under the new name.** Run this in Neo4j, using the dimensions and similarity function your migration uses:
+
+  ```cypher
+  DROP INDEX document_embedding_vector IF EXISTS;
+  CREATE VECTOR INDEX document_embedding IF NOT EXISTS FOR (n:Document) ON (n.embedding)
+  OPTIONS {indexConfig: {`vector.dimensions`: 1536, `vector.similarity_function`: 'cosine'}};
+  ```
+
+Because of the rename, `down()` in a migration that used the old default drops `document_embedding`, not the `_vector` index. Drop the old index manually as shown above. Re-running an old migration with the new default may also fail if an equivalent index already exists under the old name.
+
 ### Eloquent + embeddings (conventions)
 
 | Concern | Recommended pattern |
