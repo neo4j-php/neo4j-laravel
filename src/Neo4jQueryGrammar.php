@@ -490,6 +490,8 @@ final class Neo4jQueryGrammar extends Grammar
     {
         $from = $this->parseTableName($query->from);
         $parts = ['MATCH (n:'.$from['name'].')'];
+        $boundVariables = ['n'];
+        $afterOptionalMatch = false;
 
         foreach ($query->joins ?? [] as $join) {
             if (! is_string($join->table)) {
@@ -501,6 +503,11 @@ final class Neo4jQueryGrammar extends Grammar
             $pattern = "({$variable}:{$table['name']})";
             $type = $this->normalizeJoinType((string) $join->type);
 
+            if ($type !== 'left' && $afterOptionalMatch) {
+                $parts[] = 'WITH '.implode(', ', $boundVariables);
+                $afterOptionalMatch = false;
+            }
+
             $clause = $type === 'left'
                 ? 'OPTIONAL MATCH '.$pattern
                 : 'MATCH '.$pattern;
@@ -511,6 +518,11 @@ final class Neo4jQueryGrammar extends Grammar
             }
 
             $parts[] = $clause;
+            $boundVariables[] = $variable;
+
+            if ($type === 'left') {
+                $afterOptionalMatch = true;
+            }
         }
 
         return implode(' ', $parts);

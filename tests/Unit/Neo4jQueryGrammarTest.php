@@ -526,6 +526,80 @@ final class Neo4jQueryGrammarTest extends TestCase
         );
     }
 
+    public function testCompilesMultipleInnerJoins(): void
+    {
+        $builder = $this->builder()
+            ->from('Role')
+            ->join('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->join('User', 'RoleUser.user_id', '=', 'User.id')
+            ->where('User.active', true)
+            ->select(['Role.*', 'User.name as user_name']);
+
+        self::assertSame(
+            'MATCH (n:Role), (RoleUser:RoleUser), (User:User) '
+                .'WHERE ((n.id = RoleUser.role_id AND RoleUser.user_id = User.id) AND (User.active = $p0)) '
+                .'RETURN n, User.name AS user_name',
+            $builder->toSql()
+        );
+        self::assertSame([true], $builder->getBindings());
+    }
+
+    public function testCompilesMultipleLeftJoinsWithPostJoinWhere(): void
+    {
+        $builder = $this->builder()
+            ->from('Role')
+            ->leftJoin('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->leftJoin('User', 'RoleUser.user_id', '=', 'User.id')
+            ->where('User.active', true)
+            ->select(['Role.*', 'User.name as user_name']);
+
+        self::assertSame(
+            'MATCH (n:Role) OPTIONAL MATCH (RoleUser:RoleUser) WHERE n.id = RoleUser.role_id '
+                .'OPTIONAL MATCH (User:User) WHERE RoleUser.user_id = User.id '
+                .'WITH n, RoleUser, User WHERE (User.active = $p0) '
+                .'RETURN n, User.name AS user_name',
+            $builder->toSql()
+        );
+        self::assertSame([true], $builder->getBindings());
+    }
+
+    public function testCompilesLeftJoinFollowedByInnerJoinUsingWith(): void
+    {
+        $builder = $this->builder()
+            ->from('Role')
+            ->leftJoin('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->join('User', 'RoleUser.user_id', '=', 'User.id')
+            ->select(['Role.*', 'User.name as user_name']);
+
+        self::assertSame(
+            'MATCH (n:Role) OPTIONAL MATCH (RoleUser:RoleUser) WHERE n.id = RoleUser.role_id '
+                .'WITH n, RoleUser MATCH (User:User) WHERE RoleUser.user_id = User.id '
+                .'RETURN n, User.name AS user_name',
+            $builder->toSql()
+        );
+    }
+
+    public function testCompilesLeftJoinFollowedByInnerAndLeftJoinWithPostJoinWhere(): void
+    {
+        $builder = $this->builder()
+            ->from('Role')
+            ->leftJoin('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->join('User', 'RoleUser.user_id', '=', 'User.id')
+            ->leftJoin('Profile', 'User.id', '=', 'Profile.user_id')
+            ->where('User.active', true)
+            ->select(['Role.*', 'User.name as user_name', 'Profile.bio']);
+
+        self::assertSame(
+            'MATCH (n:Role) OPTIONAL MATCH (RoleUser:RoleUser) WHERE n.id = RoleUser.role_id '
+                .'WITH n, RoleUser MATCH (User:User) WHERE RoleUser.user_id = User.id '
+                .'OPTIONAL MATCH (Profile:Profile) WHERE User.id = Profile.user_id '
+                .'WITH n, RoleUser, User, Profile WHERE (User.active = $p0) '
+                .'RETURN n, User.name AS user_name, Profile.bio',
+            $builder->toSql()
+        );
+        self::assertSame([true], $builder->getBindings());
+    }
+
     public function testCompilesLeftJoinWithAggregateOrderAndLimit(): void
     {
         $builder = $this->builder()
