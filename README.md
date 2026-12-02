@@ -20,7 +20,7 @@ Run Cypher through Laravel's `DB` facade, query builder, and Eloquent-style mode
 - [Configuration](#configuration)
 - [Quick Start](#5-minute-quick-start)
 - [Usage](#usage)
-- [Migrations](#migrations)
+- [Schema and migrations](#schema-and-migrations)
 - [Logging and debugging](#logging-and-debugging)
 - [Troubleshooting](#troubleshooting)
 - [Testing](#testing)
@@ -62,7 +62,7 @@ You can always talk to Neo4j with [`laudis/neo4j-php-client`](https://github.com
 | Raw Cypher | `select()`, `statement()`, `insert()`, `update()`, `delete()` with named parameters |
 | Query builder | `DB::connection('neo4j')->table('Person')->where(...)->get()` compiles to Cypher |
 | Bulk upsert | `table(...)->upsert(...)` as a single `UNWIND` + `MERGE` statement |
-| Vector search | `createVectorIndex()`, `whereVectorSimilarTo()`, optional `useVectorIndex()` |
+| Vector search | `createVectorIndex()` / `node()->vector()`, `whereVectorSimilarTo()`, optional `useVectorIndex()`; shared names via `Neo4jSchemaNames` |
 
 ### Graph relationships
 
@@ -81,6 +81,7 @@ You can always talk to Neo4j with [`laudis/neo4j-php-client`](https://github.com
 | Graph relations on models | Eloquent `matchRelationship()` with `attach` / `sync` / `detach` / `create` / eager load |
 | Migrations | Laravel's `Migrator` + Artisan commands; graph schema via `Schema::node()` / `relationship()` |
 | Transactions | `DB::transaction()` and `beginTransaction()` / `commit()` / `rollBack()` cover raw Cypher, the query builder, and Eloquent; retries on transient errors |
+| Schema / migrations | Dual API: graph-native `node()` / `relationship()` plus SQL-style `create()` / `hasTable()` / `drop()` (tables → labels); introspection via `getColumns` / `getIndexes` / `getConstraints` / `getRelationshipTypes`; schema-only `dropSchema()` |
 
 ### Developer experience
 
@@ -548,14 +549,24 @@ Container-resolved `ClientInterface`, `DriverInterface`, and `SessionInterface` 
 
 ### Vector search
 
-Requires a Neo4j vector index on the property you query:
+Requires a Neo4j vector index on the property you query. Prefer creating it via migrations so the name matches `whereVectorSimilarTo()`:
 
 ```php
-use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use App\Models\Document; // extends Neo4jModel
+use Neo4j\Neo4jLaravel\Support\Neo4jSchemaNames;
 
-$connection = DB::connection('neo4j');
-$connection->createVectorIndex('document_embedding', 'Document', 'embedding', 3);
+// Migration (up): default index name = document_embedding
+Schema::connection('neo4j')->node(Document::schemaLabel(), function ($node) {
+    $node->unique('id');
+    $node->vector('embedding', 1536); // cosine; pass 'euclidean' as 3rd arg if needed
+});
+
+// Same name helpers (optional explicit create):
+// DB::connection('neo4j')->createVectorIndex(
+//     Neo4jSchemaNames::vectorIndex('Document', 'embedding'), // or Document::vectorIndexName()
+//     'Document', 'embedding', 1536
+// );
 
 Document::query()
     ->whereVectorSimilarTo('embedding', [1.0, 0.0, 0.0], minSimilarity: 0.9)
@@ -563,7 +574,9 @@ Document::query()
     ->get();
 ```
 
-The search vector can be a float array, a Laravel `Collection`, any `Arrayable`, or a Neo4j list. Passing a **string** embeds the text through Laravel's `Stringable::toEmbeddings` macro, which `laravel/ai` registers. Without that macro, string input throws an `InvalidArgumentException`; this package does not call an embedding provider itself.
+Index naming convention (shared by migrations and queries): `{label}_{property}` in lowercase — e.g. `Document` + `embedding` → `document_embedding`. Override with the 4th arg to `vector()` or `useVectorIndex('custom_name')` on the query.
+
+The search vector can be a float array, a Laravel `Collection`, any `Arrayable`, or a Neo4j list. Passing a **string** embeds the text through Laravel's `Stringable::toEmbeddings` macro, which `laravel/ai` registers. Without that macro, string input throws an `InvalidArgumentException`; this package does not depend on `laravel/ai` and does not call an embedding provider itself.
 
 `minSimilarity` is compared with the Neo4j vector score. For cosine indexes that score is `(1 + cosine) / 2`, so orthogonal vectors score `0.5`, identical vectors score `1.0`, and `minSimilarity: 0.6` is the default.
 
@@ -575,22 +588,24 @@ Limits:
 
 Filters are applied before scoring, so `where('active', true)` never misses matches because the index returned only inactive neighbours. Filtered and unlimited searches score each node with `vector.similarity.cosine()` (exact, but a scan over the label). If your index uses euclidean similarity, call `useVectorSimilarityFunction('euclidean')` so those searches score the same way the index does.
 
+Laravel AI’s `SimilaritySearch::usingModel()`-style flow is the same query steps: scope → soft-delete aware model query → `whereVectorSimilarTo` with a string (via `toEmbeddings`) or embedding array → `limit`. See `tests/Integration/Neo4jVectorSimilaritySearchTest.php`.
+
 ---
 
-## Migrations
+## Schema and migrations
 
-This package reuses Laravel's original `Migrator` and Artisan commands. Graph schema is defined with `Schema::connection('neo4j')->node()` / `relationship()` — **labels and relationship types are not created as data**; only indexes and constraints are.
+This package reuses Laravel's original `Migrator` and Artisan commands. Prefer graph-native schema with `Schema::connection('neo4j')->node()` / `relationship()` — **labels and relationship types are not created as data**; only indexes and constraints are. Phase 1 also maps SQL-shaped `Schema::create()` / `hasTable()` / `drop()` onto labels when you need migrate-compatible blueprints.
 
 ### How it fits together
 
 Laravel's `Migrator` and Artisan commands stay unchanged. The only Neo4j-specific piece for history is a thin `MigrationRepositoryInterface` adapter:
 
 - **History CRUD** goes through the existing query builder on label `:_LaravelMigration` (`migration`, `batch`, `migrated_at`), with a uniqueness constraint on `migration`.
-- **Stock `DatabaseMigrationRepository` is not used for Neo4j** — its `create` / `hasTable` / `drop` APIs assume SQL blueprints. It remains for SQL connections via a connection-aware wrapper.
+- **Stock `DatabaseMigrationRepository` is not used for Neo4j** — history uses `Neo4jMigrationRepository`. SQL connections still use Laravel's repository via a connection-aware wrapper.
 - **Eloquent models are not used for history** — the Migrator talks to the repository contract, and `HasNeo4jConnection` would auto-assign UUID ids that Laravel's `log()` does not supply.
-- **Schema API** is graph-native (`node()` / `relationship()` → `Neo4jSchemaGrammar` Cypher). No custom `Neo4jMigrator` and no replacement Artisan commands.
+- **Schema API** supports both graph-native (`node()` / `relationship()`) and SQL-style (`create()` / `hasTable()` / `drop()`) via `Neo4jSchemaBuilder`, plus introspection and schema-only drops. No custom `Neo4jMigrator` and no replacement Artisan commands.
 
-### Create a migration
+### Create a migration (graph-native)
 
 ```bash
 php artisan make:migration create_movie_graph_schema
@@ -607,7 +622,7 @@ return new class extends Migration
         Schema::connection('neo4j')->node('Person', function ($node) {
             $node->unique('email');       // person_email_unique
             $node->index('name');         // person_name_index
-            // $node->vector('embedding', 1536); // optional vector index
+            // $node->vector('embedding', 1536); // person_embedding (matches whereVectorSimilarTo)
         });
 
         Schema::connection('neo4j')->node('Movie', function ($node) {
@@ -629,7 +644,158 @@ return new class extends Migration
 };
 ```
 
-Default schema object names are `{owner}_{properties}_{unique|index|vector}` in lowercase. Pass an explicit second argument to `unique()` / `index()` / `vector()` to override.
+Default schema object names (via `Neo4jSchemaNames`):
+
+| Kind | Pattern | Example |
+| --- | --- | --- |
+| Unique / primary | `{owner}_{properties}_{unique\|primary}` | `person_email_unique` |
+| Range / rel index | `{owner}_{properties}_index` | `person_name_index` |
+| Vector | `{owner}_{property}` (same as `whereVectorSimilarTo`) | `document_embedding` |
+
+Pass an explicit name argument to `unique()` / `index()` / `vector()` to override.
+
+#### Upgrading: vector index names
+
+Migrations created with the earlier default (`{owner}_{property}_vector`, for example `document_embedding_vector`) produced vector index names that `whereVectorSimilarTo()` does not look for. The default is now `{owner}_{property}` (`document_embedding`).
+
+Existing indexes are not renamed automatically, and Neo4j has no command to rename an index. If you created vector indexes with the old default, do one of the following:
+
+- **Keep the old name** and point queries at it:
+
+  ```php
+  Document::query()
+      ->useVectorIndex('document_embedding_vector')
+      ->whereVectorSimilarTo('embedding', $vector)
+      ->limit(10)
+      ->get();
+  ```
+
+- **Rebuild the index under the new name.** Run this in Neo4j, using the dimensions and similarity function your migration uses:
+
+  ```cypher
+  DROP INDEX document_embedding_vector IF EXISTS;
+  CREATE VECTOR INDEX document_embedding IF NOT EXISTS FOR (n:Document) ON (n.embedding)
+  OPTIONS {indexConfig: {`vector.dimensions`: 1536, `vector.similarity_function`: 'cosine'}};
+  ```
+
+Because of the rename, `down()` in a migration that used the old default drops `document_embedding`, not the `_vector` index. Drop the old index manually as shown above. Re-running an old migration with the new default may also fail if an equivalent index already exists under the old name.
+
+### Eloquent + embeddings (conventions)
+
+| Concern | Recommended pattern |
+| --- | --- |
+| Model label | Class basename Studly (`Document`), or `$table` / `setLabel()` |
+| Eloquent PK | UUID `id` (auto on create) + `unique('id')` in schema |
+| Natural keys | `unique('email')` etc. |
+| FK-style joins | `index('user_id')` on the property used in `whereColumn` joins |
+| Embeddings | `vector('embedding', $dimensions)` + store float array on the model |
+| Query | `Model::query()->whereVectorSimilarTo('embedding', …)` — index name = `Model::vectorIndexName()` |
+
+Publish optional stubs:
+
+```bash
+php artisan vendor:publish --tag=neo4j-laravel-stubs
+# → stubs/neo4j-laravel/neo4j-model.stub
+# → stubs/neo4j-laravel/neo4j-graph-migration.stub
+```
+
+### SQL-style Schema::create (Phase 1)
+
+```php
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+Schema::connection('neo4j')->create('User', function (Blueprint $table) {
+    $table->uuid('id')->primary();
+    $table->string('email')->unique();
+    $table->string('name')->index();
+});
+```
+
+> [!IMPORTANT]
+> **Typed columns are not materialized.** `string()`, `integer()`, `boolean()`, and similar blueprint methods do **not** create properties on nodes. Neo4j is schemaless for properties: `Schema::create()` only emits **constraints and indexes** (primary / unique / index / fulltext). At least one of those is required so `hasTable()` can see the label before any nodes exist.
+
+```php
+// Works: uniqueness constraint + range index
+Schema::connection('neo4j')->create('User', function (Blueprint $table) {
+    $table->uuid('id')->primary();
+    $table->string('email')->unique();
+});
+
+// Throws: no primary / unique / index / fulltext — label would be invisible to hasTable()
+Schema::connection('neo4j')->create('Post', function (Blueprint $table) {
+    $table->string('title');
+});
+```
+
+### Introspection
+
+```php
+$schema = Schema::connection('neo4j');
+
+$schema->getTables();              // labels (nodes + index/constraint targets)
+$schema->getColumns('User');       // properties seen on :User nodes
+$schema->getIndexes('User');       // indexes / uniqueness for that label
+$schema->getConstraints('User');   // Neo4j constraints (optional label/type filter)
+$schema->getRelationshipTypes();  // relationship types (data + relationship indexes)
+$schema->getForeignKeys('User');   // always [] — Neo4j has no FKs
+```
+
+### Drop semantics
+
+| API | What it removes |
+| --- | --- |
+| `dropIndex()` / `dropConstraint()` | Named schema object only — **does not** delete nodes |
+| `dropSchema('User')` / `dropSchemaIfExists('User')` | Constraints and indexes for that label — **does not** delete nodes |
+| `drop('User')` / `dropIfExists('User')` | Constraints and indexes for that label, then **`DETACH DELETE` all `:User` nodes** (SQL `DROP TABLE` semantics — data goes too) |
+| `dropAllTables()` | **All** user constraints/indexes, then **`MATCH (n) DETACH DELETE n`** — wipes the connected database |
+
+```php
+// Schema-only: keep :User nodes, remove constraints/indexes for the label
+Schema::connection('neo4j')->dropSchema('User');
+
+// Destructive: also DETACH DELETE every :User node
+Schema::connection('neo4j')->drop('User');
+```
+
+> [!WARNING]
+> Prefer `dropSchema()` / `dropIndex()` / `dropConstraint()` when you only want DDL cleanup. Use label-scoped `drop()` / `dropIfExists()` when you intentionally want SQL DROP TABLE behavior. Use `dropAllTables()` only for tests or an intentional migrate:fresh-style wipe. Never call it on a shared or production Neo4j instance.
+
+### Production safety (destructive ops)
+
+Data-deleting Schema APIs are gated so a careless `migrate:fresh` cannot wipe a production graph by default:
+
+| Operation | Deletes graph data? | Gated? |
+| --- | --- | --- |
+| `dropSchema()` / `dropIndex()` / `dropConstraint()` | No | Never blocked |
+| `drop()` / `dropIfExists()` (when label exists) | Yes — `DETACH DELETE` that label | Yes |
+| `dropAllTables()` / `migrate:fresh` | Yes — **entire** connected DB | Yes |
+| `dropDatabaseIfExists()` | Yes — drops the Neo4j database | Yes |
+
+| `NEO4J_ALLOW_DESTRUCTIVE_SCHEMA` | Behavior |
+| --- | --- |
+| unset | Allow unless `APP_ENV=production` |
+| `true` | Allow (local, CI, intentional fresh) |
+| `false` | Always block — throws `DestructiveSchemaOperationException` |
+
+Per-connection override (wins over the package env):
+
+```php
+'neo4j' => [
+    'driver' => 'neo4j',
+    // ...
+    'allow_destructive_schema' => true, // or false
+],
+```
+
+```env
+# Explicit allow for staging migrate:fresh (still irreversible — use with care)
+NEO4J_ALLOW_DESTRUCTIVE_SCHEMA=true
+```
+
+### Create / drop database
+
+`Schema::connection('neo4j')->createDatabase('analytics')` and `dropDatabaseIfExists('analytics')` compile to Neo4j multi-database Cypher. That feature is **Enterprise Edition only**. On Community, the driver throws a clear `RuntimeException` explaining the Enterprise requirement (instead of a raw `UnsupportedAdministrationCommand`). There is no Community fallback. `dropDatabaseIfExists()` is also gated by the destructive-schema flag above.
 
 ### Run, status, and rollback
 
@@ -644,16 +810,38 @@ php artisan migrate:reset --database=neo4j
 
 `migrate:install` creates the uniqueness constraint that backs the history repository when needed; `migrate` also installs it automatically if missing.
 
+#### Rollback contracts
+
+| Migration style | Typical `down()` | Effect on data |
+| --- | --- | --- |
+| Graph-native | `dropIndex()` / `dropConstraint()` | Schema only — nodes/relationships remain |
+| SQL-style | `drop('User')` / `dropIfExists('User')` | Schema **and** all `:User` nodes deleted |
+| Schema-only SQL cleanup | `dropSchema('User')` | Indexes/constraints for the label only |
+
+Write `down()` to match how `up()` was defined. Prefer graph-native or `dropSchema()` in production rollbacks unless you intentionally want SQL DROP TABLE semantics.
+
+#### Production patterns
+
+- Keep `NEO4J_ALLOW_DESTRUCTIVE_SCHEMA` unset or `false` in production; use `dropSchema` / named drops in rollbacks.
+- Do **not** run concurrent `php artisan migrate` against the same Neo4j database — history uses a uniqueness constraint on `:_LaravelMigration(migration)`, but batch allocation is not distributed-locked.
+- History is scoped per Neo4j **database** on the connection (`database` key / `NEO4J_DATABASE`), not per Laravel app name.
+- Treat `migrate:fresh` / `migrate:refresh` as wipe operations; they call `dropAllTables()` and require the destructive flag when production defaults would block them.
+
 ### Known limitations
 
 | Topic | Detail |
 | --- | --- |
-| SQL-style `Schema::create` / `hasTable` / `drop` | Not supported on Neo4j — use `node()` / `relationship()` / `dropIndex()` / `dropConstraint()` |
+| Typed blueprint columns | Not materialized as node properties — only constraints/indexes are created |
 | Schema transactions | Neo4j DDL is not wrapped in Bolt transactions by the Migrator (`supportsSchemaTransactions` is false) |
-| Rollback safety | Dropping indexes/constraints does **not** delete nodes or relationships |
-| Labels as data | Defining a node label never creates nodes |
+| Graph-native / schema-only rollback | `dropIndex()` / `dropConstraint()` / `dropSchema()` remove DDL only — **do not** delete nodes or relationships |
+| SQL-style `drop()` | **Does** `DETACH DELETE` nodes for that label (unlike `dropSchema()`); gated in production by default |
+| Destructive ops | Blocked in production unless `NEO4J_ALLOW_DESTRUCTIVE_SCHEMA=true` (or connection override) |
+| Concurrent migrate | Not supported against the same Neo4j database; run a single migrator at a time |
+| Multi-database | `createDatabase` / `dropDatabaseIfExists` need Enterprise; Community gets a rewritten driver error |
+| Labels as data | Defining a node label never creates nodes by itself |
 | History label | Fixed internal label `:_LaravelMigration` (isolated per Neo4j connection/database) |
 | Supported Neo4j | Index/constraint Cypher targets Neo4j 5.x (CI uses 5.22) |
+
 
 ---
 
@@ -685,6 +873,7 @@ Merged from the package; override with env:
 | Key | Env | Default | Purpose |
 | --- | --- | --- | --- |
 | `query_log_channel` | `NEO4J_QUERY_CHANNEL` | `''` | Named Laravel log channel for the end-of-request Cypher flush |
+| `allow_destructive_schema` | `NEO4J_ALLOW_DESTRUCTIVE_SCHEMA` | unset → allow unless `production` | Permit `drop()` / `dropAllTables()` / `migrate:fresh` / `dropDatabaseIfExists` |
 
 ---
 
@@ -746,7 +935,9 @@ In SPA / API apps, ensure `storage/debugbar` is writable and inspect the API req
 | Cypher missing from Debugbar | Install barryvdh/fruitcake Debugbar; enable the queries collector; resolve client/session from the container (or use `DB::connection('neo4j')`); for AJAX, open the API request in Debugbar |
 | `NEO4J_QUERY_CHANNEL` seems ignored | Channel name must exist under `logging.channels`; otherwise the package falls back to the default logger |
 | Unsupported PHP / Laravel | PHP 8.2+ and Illuminate 12–13 are required by Composer |
-| `Schema::create() is not supported for Neo4j` | Use `Schema::connection('neo4j')->node()` / `relationship()` instead of SQL-style tables |
+| `Neo4j Schema::create() requires at least one primary, unique, index, or fulltext` | Add a primary/unique/index/fulltext so `hasTable()` can see the label; typed columns alone are not materialized. Or use graph-native `node()` / `relationship()` |
+| `Schema::createDatabase() requires Neo4j Enterprise Edition` | Multi-database needs Enterprise; Community has no fallback. Use a single database or upgrade |
+| `destructive schema operations are disabled` | `drop()` / `dropAllTables()` / `migrate:fresh` blocked; set `NEO4J_ALLOW_DESTRUCTIVE_SCHEMA=true` only when intentional, or use `dropSchema()` |
 | Migration history / constraint errors | Ensure the Neo4j user can create constraints; run `migrate` with `--database=neo4j`; history lives under `:_LaravelMigration` |
 
 Open an issue: [github.com/neo4j-php/neo4j-laravel/issues](https://github.com/neo4j-php/neo4j-laravel/issues).
