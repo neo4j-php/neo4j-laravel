@@ -112,7 +112,7 @@ class Neo4jSchemaBuilder extends Builder
         $label = $this->connection->getTablePrefix().$table;
 
         foreach ($this->getTables() as $value) {
-            if (strcasecmp($label, (string) $value['name']) === 0) {
+            if ($label === (string) $value['name']) {
                 return true;
             }
         }

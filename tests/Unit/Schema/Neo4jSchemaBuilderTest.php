@@ -121,6 +121,7 @@ final class Neo4jSchemaBuilderTest extends TestCase
         )->getSchemaBuilder();
 
         self::assertTrue($builder->hasTable('User'));
+        self::assertFalse($builder->hasTable('user'));
         self::assertFalse($builder->hasTable('Movie'));
     }
 
