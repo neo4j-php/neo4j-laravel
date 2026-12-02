@@ -23,6 +23,7 @@ Run Cypher through Laravel's `DB` facade, query builder, and Eloquent-style mode
 - [Migrations](#migrations)
 - [Logging and debugging](#logging-and-debugging)
 - [Troubleshooting](#troubleshooting)
+- [Upgrade notes](#upgrade-notes)
 - [Testing](#testing)
 - [Contributing](#contributing)
 
@@ -40,16 +41,10 @@ You can always talk to Neo4j with [`laudis/neo4j-php-client`](https://github.com
 - Optional Cypher visibility in Laravel Debugbar's shared Queries tab
 - End-of-request query log flushing through Laravel's logger
 
-> [!WARNING]
-> **Default connection.** The package currently expects Neo4j to be your `database.default` connection (required when resolving the Neo4j client from the container). Laravel also uses the default connection for sessions, auth, and other core features.
+> [!NOTE]
+> **Default connection.** You can keep MySQL/SQLite/PostgreSQL as `database.default` and use Neo4j as a secondary connection (`DB::connection('neo4j')`, models with `$connection = 'neo4j'`). Container bindings for `ClientInterface` / `SessionInterface` resolve to the default connection when it is Neo4j, otherwise to the `neo4j` connection (or the first configured Neo4j driver).
 >
-> Practical setup:
->
-> 1. Set `DB_CONNECTION=neo4j` and configure the `neo4j` connection as shown below.
-> 2. Set `SESSION_DRIVER=file` (or another non-database driver) in `.env`.
-> 3. Prefer storing auth and other relational app data outside Neo4j unless your models intentionally use the Neo4j Eloquent integration.
->
-> Using Neo4j only as a secondary connection while keeping MySQL/SQLite/PostgreSQL as default is **not supported yet** by the service provider's client bootstrap.
+> When Neo4j **is** `database.default`, set `SESSION_DRIVER=file` (or another non-database driver) so Laravel sessions are not stored in Neo4j.
 
 ---
 
@@ -692,7 +687,7 @@ Merged from the package; override with env:
 
 ### Query log flush
 
-Each Neo4j connection keeps an in-memory query log (same entries as `getQueryLog()`, timed via the existing `logQuery()` path). After each HTTP request or console command, the buffer is flushed once as `debug` lines, then cleared.
+Each Neo4j connection can keep an in-memory query log (`enableQueryLog()` / `getQueryLog()`, timed via `logQuery()`). After each HTTP request or console command, the buffer is flushed once as `debug` lines, then cleared. Cap size with `NEO4J_QUERY_LOG_MAX_ENTRIES` (default `1000`). `QueryExecuted` still fires for Debugbar even when the in-memory log is off.
 
 | `NEO4J_QUERY_CHANNEL` | Behavior |
 | --- | --- |
@@ -734,12 +729,23 @@ In SPA / API apps, ensure `storage/debugbar` is writable and inspect the API req
 
 ---
 
+## Upgrade notes
+
+Breaking changes in the connection / decorator fixes (PR #31):
+
+- **`getPdo()` / `getReadPdo()`** throw a `LogicException` instead of returning a SQLite stub. Do not pass Neo4j connections into PDO-only helpers.
+- **`TransactionInterface` from the container** no longer opens a live Neo4j transaction on resolve. Start work with `DB::transaction()`, `beginTransaction()`, or `ClientInterface::writeTransaction()` / `readTransaction()`.
+- **`delete()`** counts nodes **and** relationships deleted (DETACH DELETE / relationship deletes).
+- **Query log** is not force-enabled; set `NEO4J_QUERY_LOG` / use Laravel’s query log APIs as needed. Size is capped via `NEO4J_QUERY_LOG_MAX_ENTRIES`.
+- **`matchRelationship()->attach()`** uses `MERGE` and accepts model instances as well as keys.
+- Prefer **`DB::connection('neo4j')`** (or a named Neo4j connection) when MySQL/SQLite is `database.default`; models should set `$connection = 'neo4j'` when Neo4j is secondary.
+
 ## Troubleshooting
 
 | Symptom | What to check |
 | --- | --- |
 | `Cannot connect to any server` / connectivity failures | Neo4j is running; `NEO4J_URL` host/port match your deployment; firewall / Docker network; try `app(ClientInterface::class)->verifyConnectivity()` |
-| `Default Neo4j connection '…' is not configured or invalid` | `database.default` must be a connection whose `driver` is `neo4j`, and that connection must exist under `database.connections` |
+| `No Neo4j database connections are configured` | Define at least one `database.connections.*` entry with `driver` => `neo4j` |
 | `Missing required URL or host/port` | Set `url`, or both `host` and `port`, on the neo4j connection |
 | Auth failures | `NEO4J_USERNAME` / `NEO4J_PASSWORD`; for Aura use the console URI (`neo4j+s://…`) and matching SSL settings |
 | Session / auth errors with Neo4j as default | Set `SESSION_DRIVER=file` (or redis, etc.); keep Laravel auth on a relational store unless you intentionally model users in Neo4j |
