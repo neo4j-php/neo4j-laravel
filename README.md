@@ -758,7 +758,7 @@ Write `down()` to match how `up()` was defined. Prefer graph-native or `dropSche
 - Keep `NEO4J_ALLOW_DESTRUCTIVE_SCHEMA` unset or `false` in production; use `dropSchema` / named drops in rollbacks.
 - Do **not** run concurrent `php artisan migrate` against the same Neo4j database — history uses a uniqueness constraint on `:_LaravelMigration(migration)`, but batch allocation is not distributed-locked.
 - History is scoped per Neo4j **database** on the connection (`database` key / `NEO4J_DATABASE`), not per Laravel app name.
-- Treat `migrate:fresh` / `migrate:refresh` as wipe operations; they call `dropAllTables()` and require the destructive flag when production defaults would block them.
+- Treat `migrate:fresh` as a wipe operation; it calls `dropAllTables()` and requires the destructive flag when production defaults would block it.
 
 ### Known limitations
 

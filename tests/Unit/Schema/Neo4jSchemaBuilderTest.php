@@ -346,6 +346,53 @@ final class Neo4jSchemaBuilderTest extends TestCase
         $this->connection()->getSchemaBuilder()->dropDatabaseIfExists('analytics');
     }
 
+    public function testBlueprintDropIsBlockedWhenDestructiveSchemaDisabled(): void
+    {
+        $this->app['config']->set('neo4j-laravel.allow_destructive_schema', false);
+
+        $this->expectException(DestructiveSchemaOperationException::class);
+
+        $this->connection()->getSchemaBuilder()->table('User', function (Blueprint $table): void {
+            $table->drop();
+        });
+    }
+
+    public function testBlueprintDropIfExistsIsBlockedWhenDestructiveSchemaDisabled(): void
+    {
+        $this->app['config']->set('neo4j-laravel.allow_destructive_schema', false);
+
+        $this->expectException(DestructiveSchemaOperationException::class);
+
+        $this->connection()->getSchemaBuilder()->table('User', function (Blueprint $table): void {
+            $table->dropIfExists();
+        });
+    }
+
+    public function testBlueprintDropColumnIsBlockedWhenDestructiveSchemaDisabled(): void
+    {
+        $this->app['config']->set('neo4j-laravel.allow_destructive_schema', false);
+
+        $this->expectException(DestructiveSchemaOperationException::class);
+
+        $this->connection()->getSchemaBuilder()->table('User', function (Blueprint $table): void {
+            $table->dropColumn('legacy_code');
+        });
+    }
+
+    public function testBlueprintDropColumnIsAllowedWhenDestructiveSchemaEnabled(): void
+    {
+        $this->app['config']->set('neo4j-laravel.allow_destructive_schema', true);
+
+        $this->connection()->getSchemaBuilder()->table('User', function (Blueprint $table): void {
+            $table->dropColumn('legacy_code');
+        });
+
+        self::assertContains(
+            'MATCH (n:User) WHERE n.legacy_code IS NOT NULL REMOVE n.legacy_code',
+            $this->statements
+        );
+    }
+
     /**
      * @param  (callable(string): SummarizedResult)|null  $readHandler
      * @param  array<string, mixed>  $config

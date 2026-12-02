@@ -446,6 +446,18 @@ class Neo4jSchemaBuilder extends Builder
         }
     }
 
+    #[\Override]
+    protected function build(Blueprint $blueprint): void
+    {
+        foreach ($blueprint->getCommands() as $command) {
+            if (in_array($command->name, ['drop', 'dropIfExists', 'dropColumn'], true)) {
+                $this->assertDestructiveSchemaAllowed((string) $command->name);
+            }
+        }
+
+        parent::build($blueprint);
+    }
+
     /**
      * @throws DestructiveSchemaOperationException
      */
@@ -458,7 +470,7 @@ class Neo4jSchemaBuilder extends Builder
         throw new DestructiveSchemaOperationException(
             "Schema::{$operation}() is blocked: Neo4j destructive schema operations are disabled. "
             .'Set NEO4J_ALLOW_DESTRUCTIVE_SCHEMA=true (or connection allow_destructive_schema=true) '
-            .'to permit drop()/dropAllTables()/migrate:fresh/dropDatabaseIfExists — these delete graph data. '
+            .'to permit drop()/dropColumn()/dropAllTables()/migrate:fresh/dropDatabaseIfExists — these delete graph data. '
             .'Prefer dropSchema()/dropIndex()/dropConstraint() for schema-only cleanup.'
         );
     }
