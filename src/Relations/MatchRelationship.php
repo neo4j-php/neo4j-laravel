@@ -2,6 +2,7 @@
 
 namespace Neo4j\Neo4jLaravel\Relations;
 
+use Illuminate\Contracts\Database\Query\Expression as ExpressionContract;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Collection as EloquentCollection;
 use Illuminate\Database\Eloquent\Model;
@@ -214,6 +215,15 @@ class MatchRelationship extends Relation
     }
 
     /**
+     * Convert Laravel's join-style existence query into a correlated Cypher
+     * matchRelationship() pattern (EXISTS { MATCH (parent)-[rel]->(related) ... }).
+     *
+     * Top-level whereHas()/has() correlate from the outer from() node (`n`).
+     * Nested whereHas (and has('a.b')) correlate from the parent existence query's
+     * related-node alias so the inner pattern walks the graph correctly.
+     *
+     * Callbacks constrain the **related node**, not relationship properties.
+     *
      * @param  \Illuminate\Database\Eloquent\Builder<TRelatedModel>  $query
      * @param  \Illuminate\Database\Eloquent\Builder<TDeclaringModel>  $parentQuery
      * @param  array|mixed  $columns
@@ -221,8 +231,91 @@ class MatchRelationship extends Relation
      */
     public function getRelationExistenceQuery(Builder $query, Builder $parentQuery, $columns = ['*'])
     {
+        // withCount() / withAggregate() pass an Expression (e.g. count(*)); refuse those.
+        if ($columns instanceof ExpressionContract) {
+            throw new RuntimeException(
+                'Count-based has() / whereHas(..., operator, count) and withCount() are not yet supported '
+                .'for Neo4j matchRelationship() relations. Use existence-only whereHas()/has() instead.'
+            );
+        }
+
+        $base = $query->getQuery();
+
+        if (! $base instanceof Neo4jQueryBuilder) {
+            throw new RuntimeException(
+                'Eloquent matchRelationship() whereHas()/has() requires models on the Neo4j connection / query builder.'
+            );
+        }
+
+        $base->correlateFromVariable = $this->existenceCorrelateFromVariable($parentQuery);
+
+        if ($base->graphRelationships === []) {
+            $parentBase = $parentQuery->getQuery();
+
+            // Inherit the parent's sequence so nested EXISTS aliases increment, then
+            // write the bump back so sibling whereHas() on the same parent stay unique.
+            // Fresh root queries still start at 0 → exists_rel_1 every time.
+            if ($parentBase instanceof Neo4jQueryBuilder) {
+                $base->existenceAliasSequence = $parentBase->existenceAliasSequence;
+            }
+
+            [$relationshipAlias, $relatedAlias] = $base->allocateExistenceAliases();
+
+            if ($parentBase instanceof Neo4jQueryBuilder) {
+                $parentBase->existenceAliasSequence = $base->existenceAliasSequence;
+            }
+
+            $base->matchRelationship(
+                $this->relationshipType,
+                $this->relatedLabel(),
+                $relationshipAlias,
+                $relatedAlias,
+            );
+        }
+
+        return $query->select($columns);
+    }
+
+    /**
+     * Left-hand Cypher variable for this existence MATCH.
+     *
+     * @param  \Illuminate\Database\Eloquent\Builder<TDeclaringModel>  $parentQuery
+     */
+    private function existenceCorrelateFromVariable(Builder $parentQuery): string
+    {
+        $parentBase = $parentQuery->getQuery();
+
+        // Nested whereHas / has('a.b'): parent is already an existence query —
+        // continue from its related node, not the root `n`.
+        if (
+            $parentBase instanceof Neo4jQueryBuilder
+            && $parentBase->correlateFromVariable !== null
+            && $parentBase->graphRelationships !== []
+        ) {
+            $parentRelationship = $parentBase->graphRelationships[array_key_last($parentBase->graphRelationships)];
+
+            return $parentRelationship['relatedAlias'];
+        }
+
+        return 'n';
+    }
+
+    /**
+     * Count-based has() / withCount() are not supported for graph relations yet.
+     *
+     * Existence-only checks (has/whereHas with implicit count >= 1) use
+     * {@see getRelationExistenceQuery()}. Asking for a numeric comparison would
+     * otherwise fall through to SQL-style count subqueries and emit invalid Cypher.
+     *
+     * @param  \Illuminate\Database\Eloquent\Builder<TRelatedModel>  $query
+     * @param  \Illuminate\Database\Eloquent\Builder<TDeclaringModel>  $parentQuery
+     * @return \Illuminate\Database\Eloquent\Builder<TRelatedModel>
+     */
+    public function getRelationExistenceCountQuery(Builder $query, Builder $parentQuery)
+    {
         throw new RuntimeException(
-            'whereHas() / has() / withCount() are not yet supported for Neo4j matchRelationship() relations.'
+            'Count-based has() / whereHas(..., operator, count) and withCount() are not yet supported '
+            .'for Neo4j matchRelationship() relations. Use existence-only whereHas()/has() instead.'
         );
     }
 

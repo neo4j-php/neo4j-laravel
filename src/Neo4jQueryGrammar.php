@@ -22,8 +22,11 @@ use WikibaseSolutions\CypherDSL\Types\PropertyTypes\BooleanType;
  *                        (cartesian-product style; inner/cross only)
  *   - matchRelationship(type, relatedLabel) -> MATCH (n:Label)-[rel:Type]-(related:Related)
  *     (direction markers Type> / <Type; optional WHERE-only related-node closure;
- *      further calls add patterns that share n)
- *     Default RETURN is n (select rel/related explicitly for graph rows)
+ *      further calls add patterns that share n;
+ *      hop quantifiers Type*1..3 / Type* / Type*2 for variable-length paths)
+ *   - matchPath(alias, type, relatedLabel) -> MATCH alias = (n)-[rel:Type*...]->(related)
+ *   - joinRelationship(...) -> same Cypher as matchRelationship (graph edge, not property join)
+ *     Default RETURN is n (select rel/related/path explicitly for graph rows)
  *     With a relationship MATCH, count(*) -> count(n) counts paths (not distinct nodes)
  *   - insertRelationship() -> MATCH nodes by property maps + CREATE directed relationship
  *     (CREATE not MERGE; builder where() is ignored)
@@ -129,6 +132,12 @@ final class Neo4jQueryGrammar extends Grammar
      */
     private function compileSelectBody(Builder $query): string
     {
+        if ($query instanceof Neo4jQueryBuilder && $query->correlateFromVariable !== null) {
+            throw new RuntimeException(
+                'correlateFromVariable is only valid inside EXISTS / whereHas subqueries; do not set it on top-level queries.'
+            );
+        }
+
         if ($this->hasVectorSimilarity($query)) {
             if ($this->graphRelationships($query) !== []) {
                 throw new RuntimeException('matchRelationship() cannot be combined with whereVectorSimilarTo().');
@@ -173,6 +182,8 @@ final class Neo4jQueryGrammar extends Grammar
         if (! empty($query->joins) && $this->hasVectorSimilarity($query)) {
             throw new RuntimeException('Joins cannot be combined with whereVectorSimilarTo().');
         }
+
+        $this->assertNoPropertyAccessOnListOrPathAliases($query);
 
         $variables = $this->compileVariableMap($query);
         $prefix = $this->compileMatchPrefix($query);
@@ -244,6 +255,49 @@ final class Neo4jQueryGrammar extends Grammar
     private function compileVariableMap(Builder $query): array
     {
         $from = $this->parseTableName($query->from);
+        $relationships = $this->graphRelationships($query);
+        $correlateFrom = $query instanceof Neo4jQueryBuilder ? $query->correlateFromVariable : null;
+
+        // whereHas / EXISTS correlation: from() is the related label; left node is the parent variable.
+        if ($correlateFrom !== null && $relationships !== []) {
+            $this->assertIdentifier($correlateFrom);
+            $relatedAlias = $relationships[array_key_last($relationships)]['relatedAlias'];
+            $map = [
+                '' => $relatedAlias,
+                $from['name'] => $relatedAlias,
+                $correlateFrom => $correlateFrom,
+            ];
+
+            // Root outer node stays addressable as `n` even when correlating from a nested alias.
+            if ($correlateFrom !== 'n') {
+                $map['n'] = 'n';
+            }
+
+            if ($from['alias'] !== null) {
+                $map[$from['alias']] = $relatedAlias;
+            }
+
+            foreach ($relationships as $relationship) {
+                $this->assertIdentifier($relationship['relationship']);
+                $this->assertIdentifier($relationship['relatedAlias']);
+                $this->assertIdentifier($relationship['type']);
+                $this->assertLabel($relationship['related']);
+
+                $map[$relationship['type']] = $relationship['relationship'];
+                $map[$relationship['relationship']] = $relationship['relationship'];
+                $map[$relationship['related']] = $relationship['relatedAlias'];
+                $map[$relationship['relatedAlias']] = $relationship['relatedAlias'];
+
+                $pathAlias = $relationship['pathAlias'] ?? null;
+                if (is_string($pathAlias) && $pathAlias !== '') {
+                    $this->assertIdentifier($pathAlias);
+                    $map[$pathAlias] = $pathAlias;
+                }
+            }
+
+            return $map;
+        }
+
         $map = [
             '' => 'n',
             $from['name'] => 'n',
@@ -273,7 +327,7 @@ final class Neo4jQueryGrammar extends Grammar
             }
         }
 
-        foreach ($this->graphRelationships($query) as $relationship) {
+        foreach ($relationships as $relationship) {
             $this->assertIdentifier($relationship['relationship']);
             $this->assertIdentifier($relationship['relatedAlias']);
             $this->assertIdentifier($relationship['type']);
@@ -288,6 +342,12 @@ final class Neo4jQueryGrammar extends Grammar
                 $map[$relationship['related']] = $relationship['relatedAlias'];
             }
             $map[$relationship['relatedAlias']] = $relationship['relatedAlias'];
+
+            $pathAlias = $relationship['pathAlias'] ?? null;
+            if (is_string($pathAlias) && $pathAlias !== '') {
+                $this->assertIdentifier($pathAlias);
+                $map[$pathAlias] = $pathAlias;
+            }
         }
 
         return $map;
@@ -327,9 +387,17 @@ final class Neo4jQueryGrammar extends Grammar
 
         if ($relationships !== []) {
             $patterns = [];
+            $correlateFrom = $query instanceof Neo4jQueryBuilder ? $query->correlateFromVariable : null;
+            $labelFromNode = $correlateFrom === null;
+            $fromVariable = $correlateFrom ?? 'n';
 
             foreach ($relationships as $index => $relationship) {
-                $patterns[] = $this->compileRelationshipPattern($from['name'], $relationship, $index === 0);
+                $patterns[] = $this->compileRelationshipPattern(
+                    $from['name'],
+                    $relationship,
+                    $labelFromNode && $index === 0,
+                    $fromVariable,
+                );
             }
 
             return 'MATCH '.implode(', ', $patterns);
@@ -359,26 +427,72 @@ final class Neo4jQueryGrammar extends Grammar
      *     related: string,
      *     relationship: string,
      *     relatedAlias: string,
-     *     direction?: 'both'|'out'|'in'
+     *     direction?: 'both'|'out'|'in',
+     *     minHops?: int|null,
+     *     maxHops?: int|null,
+     *     variableLength?: bool,
+     *     pathAlias?: string|null
      * }  $relationship
      */
-    private function compileRelationshipPattern(string $fromLabel, array $relationship, bool $labelFromNode): string
-    {
+    private function compileRelationshipPattern(
+        string $fromLabel,
+        array $relationship,
+        bool $labelFromNode,
+        string $fromVariable = 'n',
+    ): string {
         $this->assertIdentifier($relationship['type']);
         $this->assertIdentifier($relationship['relationship']);
         $this->assertIdentifier($relationship['relatedAlias']);
+        $this->assertIdentifier($fromVariable);
         $this->assertLabel($relationship['related']);
 
-        $left = $labelFromNode ? "(n:{$fromLabel})" : '(n)';
-        $rel = "[{$relationship['relationship']}:{$relationship['type']}]";
+        $left = $labelFromNode ? "({$fromVariable}:{$fromLabel})" : "({$fromVariable})";
+        $length = $this->compileRelationshipLength($relationship);
+        $rel = "[{$relationship['relationship']}:{$relationship['type']}{$length}]";
         $related = "({$relationship['relatedAlias']}:{$relationship['related']})";
         $direction = $relationship['direction'] ?? 'both';
 
-        return match ($direction) {
+        $pattern = match ($direction) {
             'out' => "{$left}-{$rel}->{$related}",
             'in' => "{$left}<-{$rel}-{$related}",
             default => "{$left}-{$rel}-{$related}",
         };
+
+        $pathAlias = $relationship['pathAlias'] ?? null;
+        if (is_string($pathAlias) && $pathAlias !== '') {
+            $this->assertIdentifier($pathAlias);
+
+            return "{$pathAlias} = {$pattern}";
+        }
+
+        return $pattern;
+    }
+
+    /**
+     * @param  array{
+     *     minHops?: int|null,
+     *     maxHops?: int|null,
+     *     variableLength?: bool
+     * }  $relationship
+     */
+    private function compileRelationshipLength(array $relationship): string
+    {
+        if (! ($relationship['variableLength'] ?? false)) {
+            return '';
+        }
+
+        $min = $relationship['minHops'] ?? null;
+        $max = $relationship['maxHops'] ?? null;
+
+        if ($min === null && $max === null) {
+            return '*';
+        }
+
+        if ($min !== null && $max !== null && $min === $max) {
+            return '*'.$min;
+        }
+
+        return '*'.($min ?? '').'..'.($max ?? '');
     }
 
     /**
@@ -1049,6 +1163,42 @@ final class Neo4jQueryGrammar extends Grammar
      */
     private function compileSubqueryMatch(Builder $query, array $outerVariables): array
     {
+        if (! empty($query->joins)) {
+            throw new RuntimeException('Joins inside subqueries are not supported on Neo4j Query Builder yet.');
+        }
+
+        $relationships = $this->graphRelationships($query);
+
+        // Graph existence / whereHas: correlate from the parent node via matchRelationship().
+        if ($relationships !== [] && $query instanceof Neo4jQueryBuilder && $query->correlateFromVariable !== null) {
+            $this->assertNoPropertyAccessOnListOrPathAliases($query);
+
+            $from = $this->parseTableName($query->from);
+            $fromVariable = $query->correlateFromVariable;
+            $patterns = [];
+
+            foreach ($relationships as $relationship) {
+                $patterns[] = $this->compileRelationshipPattern(
+                    $from['name'],
+                    $relationship,
+                    false,
+                    $fromVariable,
+                );
+            }
+
+            // Later keys win: related alias must own '' / related label, not outer `n`.
+            $subVariables = array_merge($outerVariables, $this->compileVariableMap($query));
+            $subVariables['n'] = 'n';
+
+            return ['MATCH '.implode(', ', $patterns), $subVariables];
+        }
+
+        if ($relationships !== []) {
+            throw new RuntimeException(
+                'matchRelationship() inside subqueries requires correlateFromVariable (e.g. whereHas).'
+            );
+        }
+
         $from = $this->parseTableName($query->from);
         $variable = $from['alias'] ?? $from['name'];
         $this->assertIdentifier($variable);
@@ -1057,10 +1207,6 @@ final class Neo4jQueryGrammar extends Grammar
         // already-bound join/subquery variable (sq0, sq1, …).
         if ($variable === 'n' || in_array($variable, $outerVariables, true)) {
             $variable = $this->allocateSubqueryVariable($outerVariables);
-        }
-
-        if (! empty($query->joins)) {
-            throw new RuntimeException('Joins inside subqueries are not supported on Neo4j Query Builder yet.');
         }
 
         $subVariables = $outerVariables;
@@ -1500,6 +1646,115 @@ final class Neo4jQueryGrammar extends Grammar
         $this->assertIdentifier($column);
 
         return Query::variable($variables[''] ?? 'n')->property($column);
+    }
+
+    /**
+     * Variable-length relationship aliases are lists and path aliases are paths —
+     * property access like `r.since` / `p.foo` is invalid Cypher. Refuse at compile time.
+     */
+    private function assertNoPropertyAccessOnListOrPathAliases(Builder $query): void
+    {
+        if (! $query instanceof Neo4jQueryBuilder) {
+            return;
+        }
+
+        /** @var array<string, string> $forbidden alias => kind */
+        $forbidden = [];
+
+        foreach ($query->graphRelationships as $relationship) {
+            if ($relationship['variableLength'] ?? false) {
+                $forbidden[$relationship['relationship']] = 'variable-length relationship';
+            }
+
+            $pathAlias = $relationship['pathAlias'] ?? null;
+            if (is_string($pathAlias) && $pathAlias !== '') {
+                $forbidden[$pathAlias] = 'path';
+            }
+        }
+
+        if ($forbidden === []) {
+            return;
+        }
+
+        $this->scanColumnsForForbiddenAliases($query->columns ?? null, $forbidden);
+        $this->scanWheresForForbiddenAliases($query->wheres ?? [], $forbidden);
+
+        if (is_array($query->aggregate) && isset($query->aggregate['columns']) && is_array($query->aggregate['columns'])) {
+            $this->scanColumnsForForbiddenAliases($query->aggregate['columns'], $forbidden);
+        }
+
+        $this->scanColumnsForForbiddenAliases(
+            array_values(array_filter($query->groups ?? [], 'is_string')),
+            $forbidden
+        );
+        $this->scanWheresForForbiddenAliases($query->havings ?? [], $forbidden);
+
+        foreach ($query->orders ?? [] as $order) {
+            if (isset($order['column'])) {
+                $this->assertColumnNotForbiddenAliasProperty((string) $order['column'], $forbidden);
+            }
+        }
+    }
+
+    /**
+     * @param  array<string, string>  $forbidden
+     * @param  list<mixed>|null  $columns
+     */
+    private function scanColumnsForForbiddenAliases(?array $columns, array $forbidden): void
+    {
+        if ($columns === null) {
+            return;
+        }
+
+        foreach ($columns as $column) {
+            if (is_string($column)) {
+                $this->assertColumnNotForbiddenAliasProperty($column, $forbidden);
+            }
+        }
+    }
+
+    /**
+     * @param  list<array<string, mixed>>  $wheres
+     * @param  array<string, string>  $forbidden
+     */
+    private function scanWheresForForbiddenAliases(array $wheres, array $forbidden): void
+    {
+        foreach ($wheres as $where) {
+            foreach (['column', 'first', 'second'] as $key) {
+                if (isset($where[$key]) && is_string($where[$key])) {
+                    $this->assertColumnNotForbiddenAliasProperty($where[$key], $forbidden);
+                }
+            }
+
+            if (($where['type'] ?? null) === 'Nested' && isset($where['query']) && $where['query'] instanceof Builder) {
+                $this->scanWheresForForbiddenAliases($where['query']->wheres ?? [], $forbidden);
+            }
+        }
+    }
+
+    /**
+     * @param  array<string, string>  $forbidden
+     */
+    private function assertColumnNotForbiddenAliasProperty(string $column, array $forbidden): void
+    {
+        if (! str_contains($column, '.')) {
+            return;
+        }
+
+        $alias = explode('.', $column, 2)[0];
+
+        if (! isset($forbidden[$alias])) {
+            return;
+        }
+
+        $kind = $forbidden[$alias];
+
+        throw new RuntimeException(
+            "Property access on {$kind} alias \"{$alias}\" is not supported "
+            .'(Cypher binds variable-length relationships as lists and paths as path values). '
+            .'Filter related-node properties, or use selectRaw()/whereRaw() with list/path functions '
+            .'(e.g. ALL(x IN r WHERE ...) or length(p)).'
+        );
     }
 
     private function assertIdentifier(string $identifier): void

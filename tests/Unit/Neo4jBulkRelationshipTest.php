@@ -203,6 +203,16 @@ final class Neo4jBulkRelationshipTest extends TestCase
             ->insertRelationships('ACTED_IN>', 'Movie', [['from' => ['id' => 1], 'to' => ['id' => 2]]]);
     }
 
+    public function testRejectsVariableLengthHopQuantifiers(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('does not support variable-length / path hop quantifiers');
+
+        $this->connection()->table('Person')->insertRelationships('ACTED_IN*1..2>', 'Movie', [
+            ['from' => ['id' => 1], 'to' => ['id' => 2]],
+        ]);
+    }
+
     private function connection(int $relationshipsCreated = 0, int $relationshipsDeleted = 0, int $propertiesSet = 0): Neo4jConnection
     {
         $tx = $this->createMock(TransactionInterface::class);

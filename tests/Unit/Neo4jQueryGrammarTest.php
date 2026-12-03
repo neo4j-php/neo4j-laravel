@@ -1023,6 +1023,324 @@ final class Neo4jQueryGrammarTest extends TestCase
         );
     }
 
+    public function testCompilesVariableLengthMatchRelationship(): void
+    {
+        $builder = $this->neo4jBuilder()
+            ->from('Person')
+            ->matchRelationship('KNOWS*1..3>', 'Person', 'knows', 'friend');
+
+        self::assertSame(
+            'MATCH (n:Person)-[knows:KNOWS*1..3]->(friend:Person) RETURN n',
+            $builder->toSql()
+        );
+    }
+
+    public function testCompilesUnboundedAndFixedHopMatchRelationship(): void
+    {
+        $unbounded = $this->neo4jBuilder()
+            ->from('Person')
+            ->matchRelationship('KNOWS*>', 'Person', 'knows', 'friend');
+
+        self::assertSame(
+            'MATCH (n:Person)-[knows:KNOWS*]->(friend:Person) RETURN n',
+            $unbounded->toSql()
+        );
+
+        $fixed = $this->neo4jBuilder()
+            ->from('Person')
+            ->matchRelationship('KNOWS*2>', 'Person', 'knows', 'friend');
+
+        self::assertSame(
+            'MATCH (n:Person)-[knows:KNOWS*2]->(friend:Person) RETURN n',
+            $fixed->toSql()
+        );
+    }
+
+    public function testCompilesMatchPathWithBoundPathAlias(): void
+    {
+        $builder = $this->neo4jBuilder()
+            ->from('Person')
+            ->matchPath('p', 'KNOWS*1..2>', 'Person', 'knows', 'friend')
+            ->select(['n', 'p', 'friend']);
+
+        self::assertSame(
+            'MATCH p = (n:Person)-[knows:KNOWS*1..2]->(friend:Person) RETURN n, p, friend',
+            $builder->toSql()
+        );
+    }
+
+    public function testJoinRelationshipCompilesAsMatchRelationship(): void
+    {
+        $builder = $this->neo4jBuilder()
+            ->from('Person')
+            ->joinRelationship('ACTED_IN>', 'Movie', 'role', 'film')
+            ->where('film.title', 'The Matrix')
+            ->select(['n', 'role', 'film']);
+
+        self::assertSame(
+            'MATCH (n:Person)-[role:ACTED_IN]->(film:Movie) WHERE (film.title = $p0) '
+                .'RETURN n, role, film',
+            $builder->toSql()
+        );
+        self::assertSame(['The Matrix'], $builder->getBindings());
+    }
+
+    public function testRejectsInvalidHopQuantifier(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('hop quantifier');
+
+        $this->neo4jBuilder()
+            ->from('Person')
+            ->matchRelationship('KNOWS*abc>', 'Person');
+    }
+
+    public function testCompilesOpenEndedHopRanges(): void
+    {
+        $minOnly = $this->neo4jBuilder()
+            ->from('Person')
+            ->matchRelationship('KNOWS*1..>', 'Person', 'knows', 'friend');
+
+        self::assertSame(
+            'MATCH (n:Person)-[knows:KNOWS*1..]->(friend:Person) RETURN n',
+            $minOnly->toSql()
+        );
+
+        $maxOnly = $this->neo4jBuilder()
+            ->from('Person')
+            ->matchRelationship('KNOWS*..3>', 'Person', 'knows', 'friend');
+
+        self::assertSame(
+            'MATCH (n:Person)-[knows:KNOWS*..3]->(friend:Person) RETURN n',
+            $maxOnly->toSql()
+        );
+    }
+
+    public function testRejectsEmptyHopRange(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('hop quantifier');
+
+        $this->neo4jBuilder()
+            ->from('Person')
+            ->matchRelationship('KNOWS*..>', 'Person');
+    }
+
+    public function testRejectsInvertedHopRange(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('hop range');
+
+        $this->neo4jBuilder()
+            ->from('Person')
+            ->matchRelationship('KNOWS*3..1>', 'Person');
+    }
+
+    public function testRejectsZeroHopQuantifier(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('Zero-hop relationship quantifiers');
+
+        $this->neo4jBuilder()
+            ->from('Person')
+            ->matchRelationship('KNOWS*0>', 'Person');
+    }
+
+    public function testRejectsZeroInHopRange(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('Zero-hop relationship quantifiers');
+
+        $this->neo4jBuilder()
+            ->from('Person')
+            ->matchRelationship('KNOWS*0..2>', 'Person');
+    }
+
+    public function testRejectsMatchPathWhenPathAliasIsReservedN(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('path alias must be a non-empty Cypher identifier other than "n"');
+
+        $this->neo4jBuilder()
+            ->from('Person')
+            ->matchPath('n', 'KNOWS*1..2>', 'Person', 'knows', 'friend');
+    }
+
+    public function testRejectsMatchPathWhenPathAliasIsEmpty(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('path alias must be a non-empty Cypher identifier other than "n"');
+
+        $this->neo4jBuilder()
+            ->from('Person')
+            ->matchPath('  ', 'KNOWS*1..2>', 'Person', 'knows', 'friend');
+    }
+
+    public function testRejectsMatchPathWhenPathAliasCollidesWithRelationshipAlias(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('path alias "knows" collides with a relationship alias');
+
+        $this->neo4jBuilder()
+            ->from('Person')
+            ->matchPath('knows', 'KNOWS*1..2>', 'Person', 'knows', 'friend');
+    }
+
+    public function testRejectsMatchPathWhenPathAliasCollidesWithRelatedAlias(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('path alias "friend" collides with a relationship alias');
+
+        $this->neo4jBuilder()
+            ->from('Person')
+            ->matchPath('friend', 'KNOWS*1..2>', 'Person', 'knows', 'friend');
+    }
+
+    public function testRejectsMatchPathWhenPathAliasCollidesWithEarlierPattern(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('already used');
+
+        $this->neo4jBuilder()
+            ->from('Person')
+            ->matchRelationship('KNOWS>', 'Person', 'knows', 'friend')
+            ->matchPath('friend', 'LIKES*1..2>', 'Person', 'likes', 'other');
+    }
+
+    public function testRejectsCorrelateFromVariableOnTopLevelSelect(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('correlateFromVariable is only valid inside EXISTS');
+
+        $builder = $this->neo4jBuilder()
+            ->from('Person')
+            ->matchRelationship('KNOWS>', 'Person', 'knows', 'friend');
+        $builder->correlateFromVariable = 'n';
+
+        $builder->toSql();
+    }
+
+    public function testCompilesCorrelatedWhereExistsWithMatchRelationship(): void
+    {
+        $builder = $this->neo4jBuilder()
+            ->from('Person')
+            ->whereExists(function (Builder $query): void {
+                /** @var Neo4jQueryBuilder $query */
+                $query->from('Movie')
+                    ->matchRelationship('ACTED_IN>', 'Movie', 'exists_rel', 'exists_related');
+                $query->correlateFromVariable = 'n';
+                $query->where('title', 'The Matrix');
+            });
+
+        self::assertSame(
+            'MATCH (n:Person) WHERE EXISTS { '
+                .'MATCH (n)-[exists_rel:ACTED_IN]->(exists_related:Movie) '
+                .'WHERE (exists_related.title = $p0) } RETURN n',
+            $builder->toSql()
+        );
+        self::assertSame(['The Matrix'], $builder->getBindings());
+    }
+
+    public function testRejectsPropertyAccessOnVariableLengthRelationshipAlias(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('variable-length relationship alias "r"');
+
+        $this->neo4jBuilder()
+            ->from('Person')
+            ->matchRelationship('KNOWS*1..3>', 'Person', 'r', 'friend')
+            ->where('r.since', '>', 1)
+            ->toSql();
+    }
+
+    public function testRejectsPropertyAccessOnPathAlias(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('path alias "p"');
+
+        $this->neo4jBuilder()
+            ->from('Person')
+            ->matchPath('p', 'KNOWS*1..2>', 'Person', 'knows', 'friend')
+            ->where('p.foo', 'x')
+            ->toSql();
+    }
+
+    public function testRejectsSelectPropertyAccessOnVariableLengthRelationshipAlias(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('variable-length relationship alias "r"');
+
+        $this->neo4jBuilder()
+            ->from('Person')
+            ->matchRelationship('KNOWS*1..3>', 'Person', 'r', 'friend')
+            ->select(['r.since'])
+            ->toSql();
+    }
+
+    public function testRejectsOrderByPropertyAccessOnPathAlias(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('path alias "p"');
+
+        $this->neo4jBuilder()
+            ->from('Person')
+            ->matchPath('p', 'KNOWS*1..2>', 'Person', 'knows', 'friend')
+            ->orderBy('p.foo')
+            ->toSql();
+    }
+
+    public function testRejectsAggregatePropertyAccessOnVariableLengthRelationshipAlias(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('variable-length relationship alias "r"');
+
+        $builder = $this->neo4jBuilder()
+            ->from('Person')
+            ->matchRelationship('KNOWS*1..3>', 'Person', 'r', 'friend');
+        $builder->aggregate = ['function' => 'count', 'columns' => ['r.since']];
+
+        $builder->toSql();
+    }
+
+    public function testRejectsGroupByPropertyAccessOnPathAlias(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('path alias "p"');
+
+        $this->neo4jBuilder()
+            ->from('Person')
+            ->matchPath('p', 'KNOWS*1..2>', 'Person', 'knows', 'friend')
+            ->groupBy('p.foo')
+            ->toSql();
+    }
+
+    public function testRejectsHavingPropertyAccessOnVariableLengthRelationshipAlias(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('variable-length relationship alias "r"');
+
+        $this->neo4jBuilder()
+            ->from('Person')
+            ->matchRelationship('KNOWS*1..3>', 'Person', 'r', 'friend')
+            ->groupBy('friend.name')
+            ->having('r.since', '>', 1)
+            ->toSql();
+    }
+
+    public function testAllowsRelatedNodeWhereOnVariableLengthMatch(): void
+    {
+        $builder = $this->neo4jBuilder()
+            ->from('Person')
+            ->matchRelationship('KNOWS*1..3>', 'Person', 'r', 'friend')
+            ->where('friend.name', 'Ada');
+
+        self::assertSame(
+            'MATCH (n:Person)-[r:KNOWS*1..3]->(friend:Person) WHERE (friend.name = $p0) RETURN n',
+            $builder->toSql()
+        );
+        self::assertSame(['Ada'], $builder->getBindings());
+    }
+
     public function testCompilesMatchRelationshipWithRelationshipAndRelatedWheres(): void
     {
         $builder = $this->neo4jBuilder()
@@ -1272,6 +1590,16 @@ final class Neo4jQueryGrammarTest extends TestCase
             ->insertRelationship('ACTED_IN', 'Movie', ['id' => 1], ['id' => 2]);
     }
 
+    public function testRejectsInsertRelationshipWithHopQuantifier(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('does not support variable-length / path hop quantifiers');
+
+        $this->neo4jBuilder()
+            ->from('Person')
+            ->insertRelationship('ACTED_IN*1..2>', 'Movie', ['id' => 1], ['id' => 2]);
+    }
+
     public function testRejectsMatchRelationshipCombinedWithUpdate(): void
     {
         $this->expectException(\RuntimeException::class);
@@ -1382,7 +1710,7 @@ final class Neo4jQueryGrammarTest extends TestCase
     }
 
     private function neo4jBuilder(): Neo4jQueryBuilder
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        {
+    {
         return new Neo4jQueryBuilder(
             $this->createMock(ConnectionInterface::class),
             new Neo4jQueryGrammar(),

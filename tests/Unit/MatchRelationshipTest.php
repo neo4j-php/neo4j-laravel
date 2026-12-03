@@ -3,12 +3,30 @@
 namespace Neo4j\Neo4jLaravel\Tests\Unit;
 
 use Neo4j\Neo4jLaravel\Neo4jModel;
+use Neo4j\Neo4jLaravel\Neo4jServiceProvider;
 use Neo4j\Neo4jLaravel\Relations\MatchRelationship;
-use Neo4j\Neo4jLaravel\Tests\TestCase;
+use Orchestra\Testbench\TestCase;
 use RuntimeException;
 
 final class MatchRelationshipTest extends TestCase
 {
+    protected function getPackageProviders($app): array
+    {
+        return [Neo4jServiceProvider::class];
+    }
+
+    protected function defineEnvironment($app): void
+    {
+        $app['config']->set('database.default', 'neo4j');
+        $app['config']->set('database.connections.neo4j', [
+            'driver' => 'neo4j',
+            'url' => 'bolt://127.0.0.1:7687',
+            'username' => 'neo4j',
+            'password' => 'x',
+            'database' => 'neo4j',
+        ]);
+    }
+
     public function testCompilesLazyMatchRelationshipFromRelatedSide(): void
     {
         $person = new ErPerson(['id' => 'person-1']);
@@ -74,12 +92,151 @@ final class MatchRelationshipTest extends TestCase
         );
     }
 
-    public function testWhereHasIsNotSupportedYet(): void
+    public function testWhereHasCompilesCorrelatedMatchRelationshipExists(): void
+    {
+        $sql = ErPerson::query()->whereHas('movies')->toSql();
+
+        self::assertSame(
+            'MATCH (n:ErPerson) WHERE EXISTS { '
+                .'MATCH (n)-[exists_rel_1:ACTED_IN]->(exists_related_1:ErMovie) '
+               .'} RETURN n',
+            $sql
+        );
+    }
+
+    public function testWhereHasAliasSequenceIsStableAcrossSeparateRootQueries(): void
+    {
+        $first = ErPerson::query()->whereHas('movies')->toSql();
+        $second = ErPerson::query()->whereHas('movies')->toSql();
+
+        self::assertSame($first, $second);
+        self::assertStringContainsString('exists_rel_1', $second);
+        self::assertStringNotContainsString('exists_rel_2', $second);
+    }
+
+    public function testOrWhereHasCompilesCorrelatedMatchRelationshipExists(): void
+    {
+        $builder = ErPerson::query()
+            ->where('name', 'Keanu')
+            ->orWhereHas('movies', function ($query): void {
+                $query->where('title', 'The Matrix');
+            });
+
+        self::assertSame(
+            'MATCH (n:ErPerson) WHERE ((n.name = $p0) OR EXISTS { '
+                .'MATCH (n)-[exists_rel_1:ACTED_IN]->(exists_related_1:ErMovie) '
+                .'WHERE (exists_related_1.title = $p1) '
+                .'}) RETURN n',
+            $builder->toSql()
+        );
+        self::assertSame(['Keanu', 'The Matrix'], $builder->getBindings());
+    }
+
+    public function testSiblingWhereHasUsesDistinctExistenceAliases(): void
+    {
+        $sql = ErPerson::query()
+            ->whereHas('movies')
+            ->whereHas('movies')
+            ->toSql();
+
+        self::assertSame(
+            'MATCH (n:ErPerson) WHERE (EXISTS { '
+                .'MATCH (n)-[exists_rel_1:ACTED_IN]->(exists_related_1:ErMovie) '
+                .'} AND EXISTS { '
+                .'MATCH (n)-[exists_rel_2:ACTED_IN]->(exists_related_2:ErMovie) '
+                .'}) RETURN n',
+            $sql
+        );
+    }
+
+    public function testWhereHasCallbackConstraintsRelatedNode(): void
+    {
+        $builder = ErPerson::query()->whereHas('movies', function ($query): void {
+            $query->where('title', 'The Matrix');
+        });
+
+        self::assertSame(
+            'MATCH (n:ErPerson) WHERE EXISTS { '
+                .'MATCH (n)-[exists_rel_1:ACTED_IN]->(exists_related_1:ErMovie) '
+               .'WHERE (exists_related_1.title = $p0) '
+               .'} RETURN n',
+            $builder->toSql()
+        );
+        self::assertSame(['The Matrix'], $builder->getBindings());
+    }
+
+    public function testWhereHasIncomingRelationship(): void
+    {
+        $sql = ErMovie::query()->whereHas('actors')->toSql();
+
+        self::assertSame(
+            'MATCH (n:ErMovie) WHERE EXISTS { '
+                .'MATCH (n)<-[exists_rel_1:ACTED_IN]-(exists_related_1:ErPerson) '
+               .'} RETURN n',
+            $sql
+        );
+    }
+
+    public function testWhereDoesntHaveCompilesNotExists(): void
+    {
+        $sql = ErPerson::query()->whereDoesntHave('movies')->toSql();
+
+        self::assertSame(
+            'MATCH (n:ErPerson) WHERE NOT EXISTS { '
+                .'MATCH (n)-[exists_rel_1:ACTED_IN]->(exists_related_1:ErMovie) '
+               .'} RETURN n',
+            $sql
+        );
+    }
+
+    public function testNestedWhereHasCorrelatesFromParentRelatedNode(): void
+    {
+        $builder = ErPerson::query()->whereHas('movies', function ($query): void {
+            $query->whereHas('studio', function ($inner): void {
+                $inner->where('name', 'Warner');
+            });
+        });
+
+        self::assertSame(
+            'MATCH (n:ErPerson) WHERE EXISTS { '
+                .'MATCH (n)-[exists_rel_1:ACTED_IN]->(exists_related_1:ErMovie) '
+                .'WHERE EXISTS { '
+                .'MATCH (exists_related_1)-[exists_rel_2:MADE_BY]->(exists_related_2:ErStudio) '
+                .'WHERE (exists_related_2.name = $p0) '
+                .'} } RETURN n',
+            $builder->toSql()
+        );
+        self::assertSame(['Warner'], $builder->getBindings());
+    }
+
+    public function testDotNotationHasCorrelatesNestedExistence(): void
+    {
+        $sql = ErPerson::query()->has('movies.studio')->toSql();
+
+        self::assertSame(
+            'MATCH (n:ErPerson) WHERE EXISTS { '
+                .'MATCH (n)-[exists_rel_1:ACTED_IN]->(exists_related_1:ErMovie) '
+                .'WHERE EXISTS { '
+                .'MATCH (exists_related_1)-[exists_rel_2:MADE_BY]->(exists_related_2:ErStudio) '
+                .'} } RETURN n',
+            $sql
+        );
+    }
+
+    public function testCountBasedHasIsNotSupported(): void
     {
         $this->expectException(RuntimeException::class);
-        $this->expectExceptionMessage('whereHas() / has() / withCount()');
+        $this->expectExceptionMessage('Count-based has()');
 
-        ErPerson::query()->whereHas('movies')->toSql();
+        ErPerson::query()->has('movies', '>=', 2)->toSql();
+    }
+
+    public function testWithCountIsNotSupported(): void
+    {
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('withCount()');
+
+        ErPerson::query()->withCount('movies')->toSql();
     }
 }
 
@@ -109,4 +266,18 @@ final class ErMovie extends Neo4jModel
     {
         return $this->matchRelationship(ErPerson::class, '<ACTED_IN');
     }
+
+    public function studio(): MatchRelationship
+    {
+        return $this->matchRelationship(ErStudio::class, 'MADE_BY>');
+    }
+}
+
+final class ErStudio extends Neo4jModel
+{
+    protected $table = 'ErStudio';
+
+    protected $guarded = [];
+
+    public $timestamps = false;
 }
