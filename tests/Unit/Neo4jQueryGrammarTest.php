@@ -1252,6 +1252,171 @@ final class Neo4jQueryGrammarTest extends TestCase
         );
     }
 
+    public function testSelfRelationExistsReferencesTheOuterTableByItsBareLabel(): void
+    {
+        $builder = $this->builder()
+            ->from('SelfRefPerson')
+            ->whereExists(function (Builder $query): void {
+                $query->from('SelfRefPerson as laravel_reserved_0')
+                    ->whereColumn('laravel_reserved_0.id', 'SelfRefPerson.manager_id');
+            })
+            ->select(['SelfRefPerson.name']);
+
+        self::assertSame(
+            'MATCH (n:SelfRefPerson) WHERE EXISTS { MATCH (laravel_reserved_0:SelfRefPerson) '
+                .'WHERE laravel_reserved_0.id = n.manager_id } RETURN n.name',
+            $builder->toSql()
+        );
+    }
+
+    public function testExistsSubqueryWithPivotJoinKeepsOuterLabelOnTheOuterNode(): void
+    {
+        $builder = $this->builder()
+            ->from('SelfRefPerson')
+            ->whereExists(function (Builder $query): void {
+                $query->from('SelfRefPerson as laravel_reserved_0')
+                    ->join('SelfRefFriendship', 'laravel_reserved_0.id', '=', 'SelfRefFriendship.friend_id')
+                    ->whereColumn('SelfRefPerson.id', 'SelfRefFriendship.person_id');
+            })
+            ->select(['SelfRefPerson.name']);
+
+        self::assertSame(
+            'MATCH (n:SelfRefPerson) WHERE EXISTS { MATCH (laravel_reserved_0:SelfRefPerson), '
+                .'(SelfRefFriendship:SelfRefFriendship) '
+                .'WHERE (laravel_reserved_0.id = SelfRefFriendship.friend_id AND n.id = SelfRefFriendship.person_id) } '
+                .'RETURN n.name',
+            $builder->toSql()
+        );
+    }
+
+    public function testRejectsOuterJoinInsideSubquery(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('inside subqueries');
+
+        $this->builder()
+            ->from('Role')
+            ->whereExists(function (Builder $query): void {
+                $query->from('User')
+                    ->leftJoin('RoleUser', 'User.id', '=', 'RoleUser.user_id')
+                    ->whereColumn('User.role_id', 'Role.id');
+            })
+            ->toSql();
+    }
+
+    public function testCompilesSelectSubqueryAsCountSubquery(): void
+    {
+        $builder = $this->neo4jBuilder()
+            ->from('SelfRefPerson')
+            ->select(['SelfRefPerson.*'])
+            ->selectSub(function (Builder $query): void {
+                $query->from('SelfRefPerson as laravel_reserved_0')
+                    ->selectRaw('count(*)')
+                    ->whereColumn('laravel_reserved_0.manager_id', 'SelfRefPerson.id');
+            }, 'reports_count');
+
+        self::assertSame(
+            'MATCH (n:SelfRefPerson) RETURN n, COUNT { MATCH (laravel_reserved_0:SelfRefPerson) '
+                .'WHERE laravel_reserved_0.manager_id = n.id } AS reports_count',
+            $builder->toSql()
+        );
+    }
+
+    public function testSelectSubqueryParametersAreNumberedBeforeTheOuterWhere(): void
+    {
+        $builder = $this->neo4jBuilder()
+            ->from('SelfRefPerson')
+            ->select(['SelfRefPerson.*'])
+            ->selectSub(function (Builder $query): void {
+                $query->from('SelfRefPerson as laravel_reserved_0')
+                    ->selectRaw('count(*)')
+                    ->whereColumn('laravel_reserved_0.manager_id', 'SelfRefPerson.id')
+                    ->where('laravel_reserved_0.active', true);
+            }, 'reports_count')
+            ->where('SelfRefPerson.name', 'Grace');
+
+        // Laravel flattens bindings select-first: [true, 'Grace'] => $p0, $p1.
+        self::assertSame([true, 'Grace'], $builder->getBindings());
+        self::assertSame(
+            'MATCH (n:SelfRefPerson) WHERE (n.name = $p1) RETURN n, COUNT { MATCH (laravel_reserved_0:SelfRefPerson) '
+                .'WHERE (laravel_reserved_0.manager_id = n.id AND (laravel_reserved_0.active = $p0)) } AS reports_count',
+            $builder->toSql()
+        );
+    }
+
+    public function testOrdersByWithCountAliasInsteadOfANodeProperty(): void
+    {
+        $builder = $this->neo4jBuilder()
+            ->from('SelfRefPerson')
+            ->select(['SelfRefPerson.name'])
+            ->selectSub(function (Builder $query): void {
+                $query->from('SelfRefPerson as laravel_reserved_0')
+                    ->selectRaw('count(*)')
+                    ->whereColumn('laravel_reserved_0.manager_id', 'SelfRefPerson.id');
+            }, 'reports_count')
+            ->orderByDesc('reports_count');
+
+        self::assertSame(
+            'MATCH (n:SelfRefPerson) RETURN n.name, COUNT { MATCH (laravel_reserved_0:SelfRefPerson) '
+                .'WHERE laravel_reserved_0.manager_id = n.id } AS reports_count ORDER BY reports_count DESC',
+            $builder->toSql()
+        );
+    }
+
+    public function testOrdersByPlainAsAliasInsteadOfANodeProperty(): void
+    {
+        $builder = $this->builder()
+            ->from('Role')
+            ->select(['Role.name as label'])
+            ->orderBy('label');
+
+        self::assertSame('MATCH (n:Role) RETURN n.name AS label ORDER BY label ASC', $builder->toSql());
+    }
+
+    public function testRejectsSelectSubqueryWithVectorSimilarity(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('cannot be combined with whereVectorSimilarTo');
+
+        $this->neo4jBuilder()
+            ->from('Post')
+            ->selectSub(function (Builder $query): void {
+                $query->from('Comment as c')->selectRaw('count(*)')->whereColumn('c.post_id', 'Post.id');
+            }, 'comments_count')
+            ->whereVectorSimilarTo('embedding', [0.1, 0.2, 0.3])
+            ->toSql();
+    }
+
+    public function testRejectsSelectSubqueryThatIsNotCount(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('Only count(*)');
+
+        $this->neo4jBuilder()
+            ->from('SelfRefPerson')
+            ->select(['SelfRefPerson.*'])
+            ->selectSub(function (Builder $query): void {
+                $query->from('Post as laravel_reserved_0')
+                    ->selectRaw('sum(laravel_reserved_0.score)')
+                    ->whereColumn('laravel_reserved_0.user_id', 'SelfRefPerson.id');
+            }, 'score_sum')
+            ->toSql();
+    }
+
+    public function testRejectsSelectSubqueryWithGroupBy(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('cannot be combined with aggregates, groupBy or having');
+
+        $this->neo4jBuilder()
+            ->from('SelfRefPerson')
+            ->selectSub(function (Builder $query): void {
+                $query->from('Post as laravel_reserved_0')->selectRaw('count(*)');
+            }, 'post_count')
+            ->groupBy('SelfRefPerson.team')
+            ->toSql();
+    }
+
     public function testCompilesRightJoinExists(): void
     {
         $exists = $this->builder()

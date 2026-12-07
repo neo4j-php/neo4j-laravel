@@ -51,6 +51,8 @@ use WikibaseSolutions\CypherDSL\Types\PropertyTypes\BooleanType;
  *   - union / unionAll
  *   - whereIn / whereNotIn with subquery -> IN COLLECT { ... }
  *   - whereExists / whereNotExists -> EXISTS { ... } / NOT EXISTS { ... }
+ *                        (the subquery may contain inner joins, e.g. belongsToMany pivots)
+ *   - selectSub(count(*)) -> COUNT { ... } AS alias (Eloquent withCount)
  *   - insert   -> CREATE
  *   - update   -> MATCH / SET (including increment/decrement expressions)
  *   - delete   -> MATCH / DETACH DELETE
@@ -143,6 +145,10 @@ final class Neo4jQueryGrammar extends Grammar
                 throw new RuntimeException('matchRelationship() cannot be combined with whereVectorSimilarTo().');
             }
 
+            if ($this->hasSubquerySelect($query)) {
+                throw new RuntimeException('withCount()/selectSub() cannot be combined with whereVectorSimilarTo() on Neo4j Query Builder yet.');
+            }
+
             if (! empty($query->unions) || ! empty($query->groups) || ! empty($query->havings) || $query->aggregate !== null) {
                 throw new RuntimeException('Vector similarity queries cannot be combined with union, groupBy, having, or aggregates.');
             }
@@ -189,6 +195,16 @@ final class Neo4jQueryGrammar extends Grammar
 
         $variables = $this->compileVariableMap($query);
 
+        $plainSelect = $query->aggregate === null && empty($query->groups) && empty($query->havings);
+
+        if (! $plainSelect && $this->hasSubquerySelect($query)) {
+            throw new RuntimeException('withCount()/selectSub() cannot be combined with aggregates, groupBy or having on Neo4j Query Builder yet.');
+        }
+
+        // Laravel numbers bindings select-first, so compile the select list before
+        // the MATCH/WHERE: parameters inside select subqueries then keep that order.
+        $returnClause = $plainSelect ? $this->compileReturnClause($query, $variables) : null;
+
         if ($this->hasOuterJoins($query)) {
             $prefix = $this->compileOuterJoinMatchPrefix($query, $variables);
         } else {
@@ -212,7 +228,7 @@ final class Neo4jQueryGrammar extends Grammar
             return $this->compileGroupedSelect($query, $prefix, $variables);
         }
 
-        $cypher = $prefix.' RETURN '.$this->compileReturnClause($query, $variables);
+        $cypher = $prefix.' RETURN '.($returnClause ?? $this->compileReturnClause($query, $variables));
 
         $orders = $this->compileOrders($query, $query->orders ?? []);
         if ($orders !== '') {
@@ -977,6 +993,12 @@ final class Neo4jQueryGrammar extends Grammar
 
         $parts = [];
         foreach ($columns as $column) {
+            if ($column instanceof Neo4jSubquerySelect) {
+                $parts[] = $this->compileSubquerySelect($column, $variables);
+
+                continue;
+            }
+
             if ($this->isExpression($column)) {
                 $parts[] = $this->getValue($column);
 
@@ -1048,10 +1070,18 @@ final class Neo4jQueryGrammar extends Grammar
                 $column = $this->getValue($order['column']);
             } else {
                 $columnName = (string) $order['column'];
-                // After WITH aliases (groupBy), order by the alias when present.
-                $column = ! empty($query->groups) && ! str_contains($columnName, '.')
-                    ? $this->propertyName($columnName)
-                    : $this->compileColumn($columnName, $variables)->toQuery();
+                $selectAlias = empty($query->groups) ? $this->selectListAlias($query, $columnName) : null;
+
+                if ($selectAlias !== null) {
+                    // A name returned by this query (withCount alias or `... as alias`)
+                    // is not a node property, so order by the returned alias.
+                    $column = $selectAlias;
+                } else {
+                    // After WITH aliases (groupBy), order by the alias when present.
+                    $column = ! empty($query->groups) && ! str_contains($columnName, '.')
+                        ? $this->propertyName($columnName)
+                        : $this->compileColumn($columnName, $variables)->toQuery();
+                }
             }
             $direction = strtolower((string) ($order['direction'] ?? 'asc')) === 'desc' ? 'DESC' : 'ASC';
             $parts[] = "{$column} {$direction}";
@@ -1324,7 +1354,7 @@ final class Neo4jQueryGrammar extends Grammar
     {
         [$match, $subVariables] = $this->compileSubqueryMatch($query, $outerVariables);
         $cypher = $match;
-        $where = $this->compileWhereExpression($query->wheres ?? [], $subVariables);
+        $where = $this->compileWhereExpression($this->mergeJoinWheres($query), $subVariables);
 
         if ($where !== null) {
             $cypher .= ' '.Query::new()->where($where)->build();
@@ -1349,13 +1379,77 @@ final class Neo4jQueryGrammar extends Grammar
     private function compileExistsSubqueryBody(Builder $query, array $outerVariables): string
     {
         [$match, $subVariables] = $this->compileSubqueryMatch($query, $outerVariables);
-        $where = $this->compileWhereExpression($query->wheres ?? [], $subVariables);
+        $where = $this->compileWhereExpression($this->mergeJoinWheres($query), $subVariables);
 
         if ($where === null) {
             return $match;
         }
 
         return $match.' '.Query::new()->where($where)->build();
+    }
+
+    /**
+     * Compile a select-list subquery (withCount) as a Cypher COUNT { } subquery
+     * that can see the outer `n`.
+     *
+     * Only count(*) is supported; other aggregates (withSum, withMax, ...) would
+     * need a different Cypher shape and throw instead of compiling wrongly.
+     *
+     * @param  array<string, string>  $outerVariables
+     */
+    private function compileSubquerySelect(Neo4jSubquerySelect $select, array $outerVariables): string
+    {
+        $this->assertIdentifier($select->alias);
+
+        $columns = $select->query->columns ?? null;
+        $isCount = is_array($columns)
+            && count($columns) === 1
+            && $this->isExpression($columns[0])
+            && preg_match('/^count\(\s*\*\s*\)$/i', trim((string) $this->getValue($columns[0]))) === 1;
+
+        if (! $isCount) {
+            throw new RuntimeException(
+                'Only count(*) select subqueries (withCount) are supported on Neo4j Query Builder yet; '
+                .'withSum/withAvg/withMin/withMax/withExists are not.'
+            );
+        }
+
+        if (! empty($select->query->groups) || ! empty($select->query->havings) || ! empty($select->query->unions)
+            || $select->query->limit !== null || $select->query->offset !== null) {
+            throw new RuntimeException('withCount() subqueries cannot use groupBy, having, union, limit or offset on Neo4j Query Builder.');
+        }
+
+        return 'COUNT { '.$this->compileExistsSubqueryBody($select->query, $outerVariables).' } AS '.$select->alias;
+    }
+
+    /**
+     * The alias a select-list entry returns under, when $name is one of them.
+     */
+    private function selectListAlias(Builder $query, string $name): ?string
+    {
+        foreach ($query->columns ?? [] as $column) {
+            if ($column instanceof Neo4jSubquerySelect && $column->alias === $name) {
+                return $name;
+            }
+
+            if (is_string($column) && preg_match('/^(.+?)\s+as\s+(.+)$/i', $column, $matches) === 1
+                && trim($matches[2]) === $name) {
+                return $name;
+            }
+        }
+
+        return null;
+    }
+
+    private function hasSubquerySelect(Builder $query): bool
+    {
+        foreach ($query->columns ?? [] as $column) {
+            if ($column instanceof Neo4jSubquerySelect) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -1374,23 +1468,60 @@ final class Neo4jQueryGrammar extends Grammar
             $variable = $this->allocateSubqueryVariable($outerVariables);
         }
 
-        if (! empty($query->joins)) {
-            throw new RuntimeException('Joins inside subqueries are not supported on Neo4j Query Builder yet.');
-        }
-
         $subVariables = $outerVariables;
         $subVariables[''] = $variable;
-        $subVariables[$from['name']] = $variable;
 
         if ($from['alias'] !== null) {
             $subVariables[$from['alias']] = $variable;
+
+            // An aliased subquery table shadows its bare label, as in SQL. Laravel
+            // aliases a self-relation (laravel_reserved_N) and then refers to the
+            // outer table by its bare name, which must stay bound to the outer node.
+            if (! isset($outerVariables[$from['name']])) {
+                $subVariables[$from['name']] = $variable;
+            }
+        } else {
+            $subVariables[$from['name']] = $variable;
         }
 
-        return ['MATCH ('.$variable.':'.$from['name'].')', $subVariables];
+        $patterns = ['('.$variable.':'.$from['name'].')'];
+        $taken = array_values($outerVariables);
+        $taken[] = 'n';
+        $taken[] = $variable;
+
+        // Inner/cross joins (belongsToMany pivots, hasManyThrough) become extra
+        // patterns in the same MATCH; their ON conditions are merged into the WHERE.
+        foreach ($this->joinEntries($query) as $entry) {
+            if ($entry['type'] !== 'inner' && $entry['type'] !== 'cross') {
+                throw new RuntimeException('leftJoin()/rightJoin() inside subqueries is not supported on Neo4j Query Builder yet.');
+            }
+
+            $joinVariable = $entry['variable'];
+            $this->assertIdentifier($joinVariable);
+
+            if (in_array($joinVariable, $taken, true)) {
+                $joinVariable = $this->allocateSubqueryVariable($taken);
+            }
+
+            $taken[] = $joinVariable;
+            $patterns[] = '('.$joinVariable.':'.$entry['table']['name'].')';
+
+            if ($entry['table']['alias'] !== null) {
+                $subVariables[$entry['table']['alias']] = $joinVariable;
+
+                if (! isset($subVariables[$entry['table']['name']])) {
+                    $subVariables[$entry['table']['name']] = $joinVariable;
+                }
+            } else {
+                $subVariables[$entry['table']['name']] = $joinVariable;
+            }
+        }
+
+        return ['MATCH '.implode(', ', $patterns), $subVariables];
     }
 
     /**
-     * @param  array<string, string>  $outerVariables
+     * @param  array<array-key, string>  $outerVariables
      */
     private function allocateSubqueryVariable(array $outerVariables): string
     {

@@ -448,6 +448,47 @@ final class Neo4jQueryBuilder extends Builder
     }
 
     /**
+     * Keep select subqueries (used by withCount()) as builders so the grammar can
+     * compile them against the outer `n` instead of a standalone `n`.
+     *
+     * @param  \Closure|self|\Illuminate\Database\Eloquent\Builder|\Illuminate\Database\Eloquent\Relations\Relation|string  $query
+     * @param  string  $as
+     */
+    #[\Override]
+    public function selectSub($query, $as)
+    {
+        if ($query instanceof Closure) {
+            $callback = $query;
+            $callback($query = $this->forSubQuery());
+        } elseif ($query instanceof EloquentBuilder || $query instanceof Relation) {
+            $query = $query->toBase();
+        }
+
+        if (! $query instanceof Builder) {
+            return parent::selectSub($query, $as);
+        }
+
+        $this->columns[] = new Neo4jSubquerySelect($query, (string) $as);
+        $this->addBinding($query->getBindings(), 'select');
+
+        return $this;
+    }
+
+    /**
+     * exists() never returns select-list values, so bindings from select subqueries
+     * (withCount, selectSub) must not be sent with its Cypher.
+     */
+    #[\Override]
+    public function exists()
+    {
+        if (! empty($this->bindings['select'])) {
+            return $this->cloneWithoutBindings(['select'])->exists();
+        }
+
+        return parent::exists();
+    }
+
+    /**
      * Filter by similarity against a stored embedding property.
      *
      * Same signature as Laravel's whereVectorSimilarTo(). The vector may be:
