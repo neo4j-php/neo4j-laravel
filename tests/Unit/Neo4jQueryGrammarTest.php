@@ -1064,10 +1064,33 @@ final class Neo4jQueryGrammarTest extends TestCase
     public function testRejectsFullOuterJoinType(): void
     {
         $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('use leftJoin/rightJoin');
 
         $this->builder()
             ->from('Role')
             ->join('RoleUser', 'Role.id', '=', 'RoleUser.role_id', 'full outer')
+            ->toSql();
+    }
+
+    public function testRejectsUnknownJoinType(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('Unsupported join type for Neo4j Query Builder: sideways');
+
+        $this->builder()
+            ->from('Role')
+            ->join('RoleUser', 'Role.id', '=', 'RoleUser.role_id', 'sideways')
+            ->toSql();
+    }
+
+    public function testRejectsSubqueryJoinTable(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('Subquery and expression joins are not supported');
+
+        $this->builder()
+            ->from('Role')
+            ->join(new \Illuminate\Database\Query\Expression('(select 1) as ru'), 'Role.id', '=', 'ru.role_id')
             ->toSql();
     }
 
@@ -1153,6 +1176,112 @@ final class Neo4jQueryGrammarTest extends TestCase
         );
     }
 
+    public function testNumbersJoinOnBindingsBeforeQueryWhereBindings(): void
+    {
+        $builder = $this->builder()
+            ->from('Role')
+            ->leftJoin('RoleUser', function ($join): void {
+                $join->on('Role.id', '=', 'RoleUser.role_id')
+                    ->where('RoleUser.active', '=', true);
+            })
+            ->where('Role.name', 'Admin')
+            ->select(['Role.*']);
+
+        self::assertSame(
+            'MATCH (n:Role) OPTIONAL MATCH (RoleUser:RoleUser) WHERE (n.id = RoleUser.role_id AND (RoleUser.active = $p0)) '
+                .'WITH n, RoleUser WHERE (n.name = $p1) RETURN n',
+            $builder->toSql()
+        );
+        self::assertSame([true, 'Admin'], $builder->getBindings());
+    }
+
+    public function testCompilesLeftJoinAntiJoinWithWhereNull(): void
+    {
+        $builder = $this->builder()
+            ->from('Role')
+            ->leftJoin('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->whereNull('RoleUser.role_id')
+            ->select(['Role.*']);
+
+        self::assertSame(
+            'MATCH (n:Role) OPTIONAL MATCH (RoleUser:RoleUser) WHERE n.id = RoleUser.role_id '
+                .'WITH n, RoleUser WHERE (RoleUser.role_id IS NULL) RETURN n',
+            $builder->toSql()
+        );
+        self::assertSame([], $builder->getBindings());
+    }
+
+    public function testCompilesOrWhereAndNestedWhereAfterLeftJoin(): void
+    {
+        $builder = $this->builder()
+            ->from('Role')
+            ->leftJoin('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->where('Role.name', 'Admin')
+            ->orWhere('RoleUser.user_id', 'user-1')
+            ->where(function ($query): void {
+                $query->where('Role.active', true)
+                    ->orWhereNull('RoleUser.role_id');
+            })
+            ->select(['Role.*']);
+
+        self::assertSame(
+            'MATCH (n:Role) OPTIONAL MATCH (RoleUser:RoleUser) WHERE n.id = RoleUser.role_id '
+                .'WITH n, RoleUser WHERE (((n.name = $p0) OR (RoleUser.user_id = $p1)) '
+                .'AND ((n.active = $p2) OR (RoleUser.role_id IS NULL))) RETURN n',
+            $builder->toSql()
+        );
+        self::assertSame(['Admin', 'user-1', true], $builder->getBindings());
+    }
+
+    public function testCompilesWhereExistsAfterLeftJoin(): void
+    {
+        $builder = $this->neo4jBuilder()
+            ->from('Role')
+            ->leftJoin('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->whereExists(function (Builder $query): void {
+                $query->from('Permission')
+                    ->whereColumn('Permission.role_id', 'Role.id');
+            })
+            ->select(['Role.*']);
+
+        self::assertSame(
+            'MATCH (n:Role) OPTIONAL MATCH (RoleUser:RoleUser) WHERE n.id = RoleUser.role_id '
+                .'WITH n, RoleUser WHERE EXISTS { MATCH (Permission:Permission) WHERE Permission.role_id = n.id } '
+                .'RETURN n',
+            $builder->toSql()
+        );
+    }
+
+    public function testCompilesRightJoinExists(): void
+    {
+        $exists = $this->builder()
+            ->from('Role')
+            ->rightJoin('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->where('RoleUser.user_id', 'user-1');
+
+        self::assertSame(
+            'MATCH (RoleUser:RoleUser) OPTIONAL MATCH (n:Role) WHERE n.id = RoleUser.role_id '
+                .'WITH n, RoleUser WHERE (RoleUser.user_id = $p0) RETURN true AS exists LIMIT 1',
+            (new Neo4jQueryGrammar())->compileExists($exists)
+        );
+        self::assertSame(['user-1'], $exists->getBindings());
+    }
+
+    public function testCompilesDistinctAggregateOnLeftJoin(): void
+    {
+        $builder = $this->builder()
+            ->from('Role')
+            ->leftJoin('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->distinct();
+        $builder->aggregate = ['function' => 'count', 'columns' => ['RoleUser.user_id']];
+
+        self::assertSame(
+            'MATCH (n:Role) OPTIONAL MATCH (RoleUser:RoleUser) WHERE n.id = RoleUser.role_id '
+                .'RETURN count(DISTINCT RoleUser.user_id) AS aggregate',
+            $builder->toSql()
+        );
+    }
+
     public function testRejectsDuplicateJoinVariable(): void
     {
         $this->expectException(\RuntimeException::class);
@@ -1165,7 +1294,22 @@ final class Neo4jQueryGrammarTest extends TestCase
             ->toSql();
     }
 
-    public function testRejectsDuplicateInnerJoinVariable(): void
+    public function testInnerJoinRepeatedIdenticallyIsEmittedOnceAsBefore(): void
+    {
+        $builder = $this->builder()
+            ->from('Role')
+            ->join('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->join('RoleUser', 'Role.owner_id', '=', 'RoleUser.user_id')
+            ->select(['Role.*']);
+
+        self::assertSame(
+            'MATCH (n:Role), (RoleUser:RoleUser) '
+                .'WHERE (n.id = RoleUser.role_id AND n.owner_id = RoleUser.user_id) RETURN n',
+            $builder->toSql()
+        );
+    }
+
+    public function testRejectsDuplicateJoinVariableWhenAnotherJoinIsOuter(): void
     {
         $this->expectException(\RuntimeException::class);
         $this->expectExceptionMessage('already used');
@@ -1173,7 +1317,57 @@ final class Neo4jQueryGrammarTest extends TestCase
         $this->builder()
             ->from('Role')
             ->join('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->leftJoin('User', 'RoleUser.user_id', '=', 'User.id')
             ->join('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->toSql();
+    }
+
+    public function testRejectsInnerJoinReusingAliasForADifferentLabel(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('already used');
+
+        $this->builder()
+            ->from('Role')
+            ->join('User as member', 'Role.id', '=', 'member.role_id')
+            ->join('Audit as member', 'Role.id', '=', 'member.role_id')
+            ->toSql();
+    }
+
+    public function testCompilesInnerSelfJoinWithUnaliasedFrom(): void
+    {
+        $builder = $this->builder()
+            ->from('User')
+            ->join('User as manager', 'User.id', '=', 'manager.manager_id')
+            ->where('User.active', true)
+            ->select(['User.name', 'manager.name as manager_name']);
+
+        self::assertSame(
+            'MATCH (n:User), (manager:User) WHERE (n.id = manager.manager_id AND (n.active = $p0)) '
+                .'RETURN n.name, manager.name AS manager_name',
+            $builder->toSql()
+        );
+    }
+
+    public function testRejectsSelfJoinWithNeitherSideAliased(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('needs an alias on one side');
+
+        $this->builder()
+            ->from('User')
+            ->join('User', 'User.id', '=', 'User.manager_id')
+            ->toSql();
+    }
+
+    public function testRejectsInnerJoinAliasOfDrivingVariable(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('driving node');
+
+        $this->builder()
+            ->from('Role')
+            ->join('User as n', 'Role.id', '=', 'n.role_id')
             ->toSql();
     }
 
@@ -1189,15 +1383,20 @@ final class Neo4jQueryGrammarTest extends TestCase
             ->toSql();
     }
 
-    public function testRejectsJoinOntoUnaliasedFromLabel(): void
+    public function testCompilesLeftSelfJoinWithUnaliasedFrom(): void
     {
-        $this->expectException(\RuntimeException::class);
-        $this->expectExceptionMessage('alias on from()');
-
-        $this->builder()
+        $builder = $this->builder()
             ->from('User')
-            ->leftJoin('User as manager', 'User.id', '=', 'manager.manager_id')
-            ->toSql();
+            ->leftJoin('User as manager', 'User.manager_id', '=', 'manager.id')
+            ->where('User.active', true)
+            ->select(['User.name', 'manager.name as manager_name']);
+
+        self::assertSame(
+            'MATCH (n:User) OPTIONAL MATCH (manager:User) WHERE n.manager_id = manager.id '
+                .'WITH n, manager WHERE (n.active = $p0) '
+                .'RETURN n.name, manager.name AS manager_name',
+            $builder->toSql()
+        );
     }
 
     public function testRejectsJoinAliasOfDrivingVariable(): void
@@ -1211,29 +1410,91 @@ final class Neo4jQueryGrammarTest extends TestCase
             ->toSql();
     }
 
-    public function testRejectsSelfJoinWithoutDistinctJoinAlias(): void
+    public function testUnaliasedSelfJoinTakesTheBareLabel(): void
     {
-        $this->expectException(\RuntimeException::class);
-        $this->expectExceptionMessage('distinct join alias');
-
-        $this->builder()
+        $builder = $this->builder()
             ->from('User as u')
             ->leftJoin('User', 'u.id', '=', 'User.manager_id')
-            ->toSql();
+            ->where('User.active', true)
+            ->select(['u.name', 'User.name as report_name']);
+
+        self::assertSame(
+            'MATCH (n:User) OPTIONAL MATCH (User:User) WHERE n.id = User.manager_id '
+                .'WITH n, User WHERE (User.active = $p0) '
+                .'RETURN n.name, User.name AS report_name',
+            $builder->toSql()
+        );
     }
 
-    public function testRejectsSelfJoinAliasEqualToLabel(): void
+    public function testSelfJoinAliasedAsItsLabelTakesTheBareLabel(): void
     {
-        $this->expectException(\RuntimeException::class);
-        $this->expectExceptionMessage('distinct join alias');
-
-        $this->builder()
+        $builder = $this->builder()
             ->from('User as u')
             ->leftJoin('User as User', 'u.id', '=', 'User.manager_id')
+            ->select(['u.name', 'User.name as report_name']);
+
+        self::assertSame(
+            'MATCH (n:User) OPTIONAL MATCH (User:User) WHERE n.id = User.manager_id '
+                .'RETURN n.name, User.name AS report_name',
+            $builder->toSql()
+        );
+    }
+
+    public function testRejectsUnaliasedSelfJoinWhenFromAliasIsTheLabel(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('already used');
+
+        $this->builder()
+            ->from('User as User')
+            ->leftJoin('User', 'User.id', '=', 'User.manager_id')
             ->toSql();
     }
 
-    public function testRejectsSameLabelJoinedUnderTwoAliases(): void
+    public function testAliasedJoinDoesNotTakeTheBareLabelFromAnUnaliasedJoin(): void
+    {
+        $builder = $this->builder()
+            ->from('User as u')
+            ->join('User', 'u.id', '=', 'User.manager_id')
+            ->join('User as b', 'b.id', '=', 'u.mentor_id')
+            ->where('User.active', true);
+
+        self::assertSame(
+            'MATCH (n:User), (User:User), (b:User) '
+                .'WHERE ((n.id = User.manager_id AND b.id = n.mentor_id) AND (User.active = $p0)) RETURN n',
+            $builder->toSql()
+        );
+    }
+
+    public function testOuterJoinsOfOneLabelCompileInEitherOrderWhenOneIsUnaliased(): void
+    {
+        $unaliasedFirst = $this->builder()
+            ->from('Role')
+            ->leftJoin('User', 'Role.user_id', '=', 'User.id')
+            ->leftJoin('User as owner', 'Role.owner_id', '=', 'owner.id')
+            ->where('User.active', true);
+
+        $aliasedFirst = $this->builder()
+            ->from('Role')
+            ->leftJoin('User as owner', 'Role.owner_id', '=', 'owner.id')
+            ->leftJoin('User', 'Role.user_id', '=', 'User.id')
+            ->where('User.active', true);
+
+        self::assertSame(
+            'MATCH (n:Role) OPTIONAL MATCH (User:User) WHERE n.user_id = User.id '
+                .'OPTIONAL MATCH (owner:User) WHERE n.owner_id = owner.id '
+                .'WITH n, User, owner WHERE (User.active = $p0) RETURN n',
+            $unaliasedFirst->toSql()
+        );
+        self::assertSame(
+            'MATCH (n:Role) OPTIONAL MATCH (owner:User) WHERE n.owner_id = owner.id '
+                .'OPTIONAL MATCH (User:User) WHERE n.user_id = User.id '
+                .'WITH n, owner, User WHERE (User.active = $p0) RETURN n',
+            $aliasedFirst->toSql()
+        );
+    }
+
+    public function testRejectsSameLabelJoinedUnderTwoAliasesWithAnOuterJoin(): void
     {
         $this->expectException(\RuntimeException::class);
         $this->expectExceptionMessage('already joined');
@@ -1241,9 +1502,27 @@ final class Neo4jQueryGrammarTest extends TestCase
         $this->builder()
             ->from('Role')
             ->join('User as member', 'Role.id', '=', 'member.role_id')
-            ->join('User as owner', 'Role.owner_id', '=', 'owner.id')
+            ->leftJoin('User as owner', 'Role.owner_id', '=', 'owner.id')
             ->where('User.active', true)
             ->toSql();
+    }
+
+    public function testInnerOnlyQueryStillAllowsSameLabelUnderTwoAliases(): void
+    {
+        $builder = $this->builder()
+            ->from('Role')
+            ->join('User as member', 'Role.id', '=', 'member.role_id')
+            ->join('User as owner', 'Role.owner_id', '=', 'owner.id')
+            ->where('User.active', true)
+            ->select(['Role.*']);
+
+        // The bare label maps to the last alias, exactly as before outer joins existed.
+        self::assertSame(
+            'MATCH (n:Role), (member:User), (owner:User) '
+                .'WHERE ((n.id = member.role_id AND n.owner_id = owner.id) AND (owner.active = $p0)) RETURN n',
+            $builder->toSql()
+        );
+        self::assertSame([true], $builder->getBindings());
     }
 
     public function testCompilesTwoSelfJoinsWithDistinctAliases(): void
@@ -1833,7 +2112,7 @@ final class Neo4jQueryGrammarTest extends TestCase
     }
 
     private function neo4jBuilder(): Neo4jQueryBuilder
-    {
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        {
         return new Neo4jQueryBuilder(
             $this->createMock(ConnectionInterface::class),
             new Neo4jQueryGrammar(),

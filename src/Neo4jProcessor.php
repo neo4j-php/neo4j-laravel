@@ -22,6 +22,7 @@ final class Neo4jProcessor extends Processor
     public function processSelect(Builder $query, $results): array
     {
         $processed = [];
+        $wholeNodeKeys = $this->wholeNodeKeys($query);
 
         foreach ($results as $row) {
             $attributes = [];
@@ -29,7 +30,7 @@ final class Neo4jProcessor extends Processor
             // Connection::select() returns stdClass (PDO::FETCH_OBJ shape);
             // unit tests and older call sites may still pass CypherMap rows.
             foreach ($row as $key => $value) {
-                if ($value === null && $this->isWholeNodeColumn((string) $key, $query)) {
+                if ($value === null && in_array((string) $key, $wholeNodeKeys, true)) {
                     continue;
                 }
 
@@ -62,36 +63,123 @@ final class Neo4jProcessor extends Processor
     }
 
     /**
-     * Whole-node RETURN columns (n, or a join variable) are null when an outer
-     * join misses. Scalar columns such as n.name still project as null.
+     * Result keys that hold a whole node (or a null where an outer join missed).
+     *
+     * A whole-node column is null when an outer join finds no match, and is then
+     * left out of the row. Every other column, including scalar columns aliased
+     * to "n" or to a join variable, keeps its null.
+     *
+     * The keys come from the select list, mirroring how Neo4jQueryGrammar compiles
+     * RETURN: no columns or "*" return n, "Label.*" returns that label's variable
+     * (n when the label is unknown), a bare variable returns itself, and an alias
+     * renames the key. Raw expressions are always scalars.
+     *
+     * @return list<string>
      */
-    private function isWholeNodeColumn(string $key, Builder $query): bool
+    private function wholeNodeKeys(Builder $query): array
     {
-        if ($key === 'n') {
-            return true;
+        $columns = $query->columns ?? null;
+
+        if (! is_array($columns) || $columns === []) {
+            return ['n'];
         }
+
+        $keys = [];
+
+        foreach ($columns as $column) {
+            // Raw expressions are scalars, never whole nodes.
+            if (! is_string($column)) {
+                continue;
+            }
+
+            $alias = null;
+
+            if (preg_match('/^(.+?)\s+as\s+(.+)$/i', $column, $matches) === 1) {
+                $column = trim($matches[1]);
+                $alias = trim($matches[2]);
+            }
+
+            $variable = null;
+
+            if ($column === '*') {
+                $variable = 'n';
+            } elseif (preg_match('/^([A-Za-z_][A-Za-z0-9_]*)\.\*$/', $column, $matches) === 1) {
+                $variable = $this->variableFor($matches[1], $query) ?? 'n';
+            } elseif (! str_contains($column, '.')) {
+                $variable = $this->variableFor($column, $query);
+            }
+
+            if ($variable !== null) {
+                $keys[] = $alias ?? $variable;
+            }
+        }
+
+        return $keys;
+    }
+
+    /**
+     * Cypher variable a table name, alias or variable resolves to, or null.
+     *
+     * Mirrors Neo4jQueryGrammar::compileVariableMap(): a join's variable (its
+     * alias, or its label when unaliased) names that join; otherwise the from()
+     * label and alias map to "n"; otherwise a label joined under an alias maps to
+     * the last such join.
+     */
+    private function variableFor(string $name, Builder $query): ?string
+    {
+        if ($name === 'n') {
+            return 'n';
+        }
+
+        $joins = [];
 
         foreach ($query->joins ?? [] as $join) {
-            $table = $join->table ?? null;
+            $table = $this->parseTable($join->table ?? null);
 
-            if (! is_string($table) || $table === '') {
+            if ($table === null) {
                 continue;
             }
 
-            if (preg_match('/^(.+?)\s+as\s+(.+)$/i', $table, $matches) === 1) {
-                if (trim($matches[2]) === $key) {
-                    return true;
-                }
+            $joinVariable = $table['alias'] ?? $table['name'];
 
-                continue;
+            if ($name === $joinVariable) {
+                return $joinVariable;
             }
 
-            if ($table === $key) {
-                return true;
+            $joins[] = $table;
+        }
+
+        $from = $this->parseTable($query->from ?? null);
+
+        if ($from !== null && ($name === $from['name'] || $name === $from['alias'])) {
+            return 'n';
+        }
+
+        $variable = null;
+
+        foreach ($joins as $table) {
+            if ($name === $table['name']) {
+                $variable = $table['alias'] ?? $table['name'];
             }
         }
 
-        return false;
+        return $variable;
+    }
+
+    /**
+     * @return array{name: string, alias: string|null}|null
+     */
+    private function parseTable(mixed $table): ?array
+    {
+        if (! is_string($table) || $table === '') {
+            return null;
+        }
+
+        if (preg_match('/^(.+?)\s+as\s+(.+)$/i', $table, $matches) === 1) {
+            return ['name' => trim($matches[1]), 'alias' => trim($matches[2])];
+        }
+
+        return ['name' => $table, 'alias' => null];
     }
 
     private function normalizeValue(mixed $value): mixed

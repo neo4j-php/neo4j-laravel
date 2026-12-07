@@ -361,14 +361,22 @@ DB::connection('neo4j')
 Current limits:
 
 - Multiple `leftJoin`s (and `leftJoin` mixed with inner `join`) are supported
-- A query may use only a single `rightJoin`, with no other joins
+- A `rightJoin` cannot be combined with other joins, and a query may use only one of them
 - Full outer joins are not supported
 - `groupBy` / `having` cannot be combined with joins yet
-- Each join needs its own Cypher variable. Repeating a label with no alias, reusing an alias, or aliasing a join as `n` throws
-- A self-join needs an alias on `from()` and a distinct alias on the join, for example `from('User as u')->leftJoin('User as manager', 'u.id', '=', 'manager.manager_id')`. The label and the `from()` alias both refer to the driving node. `leftJoin('User')` and `leftJoin('User as User')` throw
-- The same label cannot be joined twice under different aliases (`User as member` and `User as owner`). The bare label would point at only one of them
+- Each join needs its own Cypher variable. Aliasing a join as `n` or reusing an alias for a different label throws. This applies to plain `join()` too, because those queries would otherwise compile to the wrong Cypher
+- A self-join follows SQL naming and needs an alias on at least one side. `from('User')->leftJoin('User as manager', 'User.manager_id', '=', 'manager.id')`: `User` is the driving node. `from('User as u')->leftJoin('User', 'u.id', '=', 'User.manager_id')`: `u` is the driving node and `User` is the joined one. `from('User')->join('User', ...)` is ambiguous and throws
+- Queries with only `join()` / `crossJoin()` keep their original behaviour: repeating an identical join (same alias and label) is emitted once, and the same label may be joined under different aliases (`User as member` and `User as owner`), in which case the bare label (`User.active`) refers to the last one
+- When one join of a label is unaliased (`join('User', ...)`), the bare label always refers to that join, as in SQL, whatever order the other aliased joins of `User` come in
+- Queries that use `leftJoin()` or `rightJoin()` are strict about both: a repeated join variable, or the same label joined under two aliases, throws, because each `OPTIONAL MATCH` needs one unambiguous variable
 - `count(*)` on a `rightJoin` compiles to Cypher `count(*)`, so unmatched `from()` rows are counted
 - An unmatched `rightJoin` does not expand `from().*` into null columns. Select scalar columns such as `Role.name` to project those nulls
+- A whole-node column (`Role.*`, `RoleUser.*` or `Role.* as r`) that comes back null on an unmatched row is left out of that row instead of being returned as null, so rows from one query can have different keys. Scalar columns, raw expressions and anything aliased to a property keep their null, even when the alias is `n` or a join alias
+- A joined column selected without an alias is keyed by its qualified name (`RoleUser.user_id`), not `user_id`. Alias it (`RoleUser.user_id as user_id`) to get a plain key
+
+Neo4j version: the join Cypher (`OPTIONAL MATCH ... WHERE`, `WITH`, `EXISTS { }`) only uses syntax available since Neo4j 5.0. Joins are tested on Neo4j 5.1 and 5.22.
+
+Performance: `join()` and the optional side of `leftJoin()` / `rightJoin()` match each label separately and then filter on the `ON` condition, which is a filtered cartesian product. On large labels, run `EXPLAIN` on the generated Cypher (`->toSql()`) and index the property used in the `ON` condition so Neo4j can plan a hash join or an index lookup.
 
 ### Relationship patterns
 
