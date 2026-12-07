@@ -2,11 +2,17 @@
 
 namespace Neo4j\Neo4jLaravel\Tests\Unit;
 
+use Closure;
+use Illuminate\Database\Connection;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Fluent;
 use InvalidArgumentException;
+use Laudis\Neo4j\Contracts\ClientInterface;
+use Neo4j\Neo4jLaravel\Neo4jConnection;
 use Neo4j\Neo4jLaravel\Neo4jSchemaGrammar;
 use PHPUnit\Framework\TestCase;
+use ReflectionClass;
+use ReflectionNamedType;
 
 final class Neo4jSchemaGrammarTest extends TestCase
 {
@@ -98,7 +104,7 @@ final class Neo4jSchemaGrammarTest extends TestCase
 
     public function testCompilesCreateAsUniqueConstraintForAutoIncrementColumns(): void
     {
-        $blueprint = new Blueprint('migrations', function (Blueprint $table): void {
+        $blueprint = $this->blueprint('migrations', function (Blueprint $table): void {
             $table->increments('id');
             $table->string('migration');
             $table->integer('batch');
@@ -114,7 +120,7 @@ final class Neo4jSchemaGrammarTest extends TestCase
 
     public function testCompilesUniqueConstraint(): void
     {
-        $blueprint = new Blueprint('User');
+        $blueprint = $this->blueprint('User');
 
         self::assertSame(
             'CREATE CONSTRAINT user_email_unique IF NOT EXISTS FOR (n:User) REQUIRE n.email IS UNIQUE',
@@ -127,7 +133,7 @@ final class Neo4jSchemaGrammarTest extends TestCase
 
     public function testCompilesCompositeUniqueConstraint(): void
     {
-        $blueprint = new Blueprint('User');
+        $blueprint = $this->blueprint('User');
 
         self::assertSame(
             'CREATE CONSTRAINT user_org_email_unique IF NOT EXISTS FOR (n:User) REQUIRE (n.org_id, n.email) IS UNIQUE',
@@ -140,7 +146,7 @@ final class Neo4jSchemaGrammarTest extends TestCase
 
     public function testCompilesRangeIndex(): void
     {
-        $blueprint = new Blueprint('User');
+        $blueprint = $this->blueprint('User');
 
         self::assertSame(
             'CREATE RANGE INDEX user_name_index IF NOT EXISTS FOR (n:User) ON (n.name)',
@@ -153,7 +159,7 @@ final class Neo4jSchemaGrammarTest extends TestCase
 
     public function testCompilesFulltextIndex(): void
     {
-        $blueprint = new Blueprint('Article');
+        $blueprint = $this->blueprint('Article');
 
         self::assertSame(
             'CREATE FULLTEXT INDEX article_body_fulltext IF NOT EXISTS FOR (n:Article) ON EACH [n.body]',
@@ -166,7 +172,7 @@ final class Neo4jSchemaGrammarTest extends TestCase
 
     public function testCompilesDropColumnAsRemoveProperty(): void
     {
-        $blueprint = new Blueprint('User');
+        $blueprint = $this->blueprint('User');
 
         self::assertSame([
             'MATCH (n:User) WHERE n.nickname IS NOT NULL REMOVE n.nickname',
@@ -177,7 +183,7 @@ final class Neo4jSchemaGrammarTest extends TestCase
 
     public function testForeignKeysAreNoOps(): void
     {
-        $blueprint = new Blueprint('User');
+        $blueprint = $this->blueprint('User');
         $grammar = new Neo4jSchemaGrammar();
 
         self::assertNull($grammar->compileForeign($blueprint, new Fluent()));
@@ -188,7 +194,7 @@ final class Neo4jSchemaGrammarTest extends TestCase
     {
         $this->expectException(InvalidArgumentException::class);
 
-        $blueprint = new Blueprint('bad-label', function (Blueprint $table): void {
+        $blueprint = $this->blueprint('bad-label', function (Blueprint $table): void {
             $table->increments('id');
         });
         $blueprint->create();
@@ -201,7 +207,7 @@ final class Neo4jSchemaGrammarTest extends TestCase
         $grammar = new Neo4jSchemaGrammar();
         $grammar->setTablePrefix('app_');
 
-        $blueprint = new Blueprint('User');
+        $blueprint = $this->blueprint('User');
 
         self::assertSame(
             'CREATE CONSTRAINT user_email_unique IF NOT EXISTS FOR (n:app_User) REQUIRE n.email IS UNIQUE',
@@ -229,7 +235,7 @@ final class Neo4jSchemaGrammarTest extends TestCase
 
     public function testCompileCreateIgnoresTypedColumnsWithoutPrimary(): void
     {
-        $blueprint = new Blueprint('Post', function (Blueprint $table): void {
+        $blueprint = $this->blueprint('Post', function (Blueprint $table): void {
             $table->string('title');
             $table->integer('views');
         });
@@ -239,5 +245,26 @@ final class Neo4jSchemaGrammarTest extends TestCase
             [],
             (new Neo4jSchemaGrammar())->compileCreate($blueprint, new Fluent(['name' => 'create']))
         );
+    }
+
+    /**
+     * Build a Blueprint across Laravel versions.
+     *
+     * Laravel 12.x (late) and 13 use `new Blueprint(Connection, $table, ?Closure)`;
+     * earlier releases use `new Blueprint($table, ?Closure)`.
+     */
+    private function blueprint(string $table, ?Closure $callback = null): Blueprint
+    {
+        $first = (new ReflectionClass(Blueprint::class))->getConstructor()?->getParameters()[0] ?? null;
+        $type = $first?->getType();
+
+        if ($type instanceof ReflectionNamedType && is_a($type->getName(), Connection::class, true)) {
+            $connection = new Neo4jConnection($this->createStub(ClientInterface::class));
+            $connection->useDefaultSchemaGrammar();
+
+            return new Blueprint($connection, $table, $callback);
+        }
+
+        return new Blueprint($table, $callback);
     }
 }

@@ -75,14 +75,14 @@ final class Neo4jBuilder extends Neo4jSchemaBuilder
      * @return list<array{name: string, schema: null, size: null, comment: null, collation: null, engine: null}>
      */
     #[\Override]
-    public function getTables()
+    public function getTables($schema = null)
     {
         /** @var Neo4jSchemaGrammar $grammar */
         $grammar = $this->grammar;
 
         $names = [];
 
-        foreach ($this->connection->selectFromWriteConnection($grammar->compileTables()) as $row) {
+        foreach ($this->connection->selectFromWriteConnection($grammar->compileTables(null)) as $row) {
             $name = is_object($row) ? ($row->name ?? null) : ($row['name'] ?? null);
 
             if (is_string($name) && $name !== '') {
@@ -131,7 +131,7 @@ final class Neo4jBuilder extends Neo4jSchemaBuilder
         $grammar = $this->grammar;
 
         return $this->connection->getPostProcessor()->processColumns(
-            $this->connection->selectFromWriteConnection($grammar->compileColumns($table))
+            $this->connection->selectFromWriteConnection($grammar->compileColumns(null, $table))
         );
     }
 
@@ -148,7 +148,7 @@ final class Neo4jBuilder extends Neo4jSchemaBuilder
         $grammar = $this->grammar;
 
         return $this->connection->getPostProcessor()->processIndexes(
-            $this->connection->selectFromWriteConnection($grammar->compileIndexes($table))
+            $this->connection->selectFromWriteConnection($grammar->compileIndexes(null, $table))
         );
     }
 

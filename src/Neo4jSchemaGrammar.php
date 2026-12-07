@@ -19,8 +19,32 @@ use InvalidArgumentException;
  */
 final class Neo4jSchemaGrammar extends Grammar
 {
+    /**
+     * Label prefix applied to Blueprint table names (Laravel "table prefix").
+     *
+     * Held on the grammar itself: Laravel 12.x (late) and 13 delegate
+     * getTablePrefix()/setTablePrefix() to a connection this grammar is never
+     * constructed with, and older releases keep their own property. Owning the
+     * value here behaves the same on every supported Laravel version.
+     */
+    private string $labelPrefix = '';
+
     public function __construct()
     {
+    }
+
+    #[\Override]
+    public function getTablePrefix()
+    {
+        return $this->labelPrefix;
+    }
+
+    #[\Override]
+    public function setTablePrefix($prefix)
+    {
+        $this->labelPrefix = (string) $prefix;
+
+        return $this;
     }
 
     /**
@@ -330,7 +354,7 @@ final class Neo4jSchemaGrammar extends Grammar
      * Community Edition rejects this Cypher; callers should treat that as an
      * environment limitation, not a driver bug.
      */
-    public function compileCreateDatabase($name, $connection): string
+    public function compileCreateDatabase($name, $connection = null): string
     {
         $this->assertIdentifier((string) $name);
 
@@ -350,7 +374,10 @@ final class Neo4jSchemaGrammar extends Grammar
         return sprintf('DROP DATABASE %s IF EXISTS', $name);
     }
 
-    public function compileTables(): string
+    /**
+     * @param  string|null  $schema  Unused (Neo4j has no schemas); kept for Laravel's signature.
+     */
+    public function compileTables($schema = null): string
     {
         return 'CALL db.labels() YIELD label RETURN label AS name ORDER BY name';
     }
@@ -376,7 +403,11 @@ RETURN labelsOrTypes
 CYPHER;
     }
 
-    public function compileColumns($table): string
+    /**
+     * @param  string|null  $schema  Unused (Neo4j has no schemas); kept for Laravel's signature.
+     * @param  string  $table  Label (table prefix already applied by the caller)
+     */
+    public function compileColumns($schema, $table): string
     {
         $label = (string) $table;
         $this->assertIdentifier($label);
@@ -395,7 +426,11 @@ CYPHER,
         );
     }
 
-    public function compileIndexes($table): string
+    /**
+     * @param  string|null  $schema  Unused (Neo4j has no schemas); kept for Laravel's signature.
+     * @param  string  $table  Label (table prefix already applied by the caller)
+     */
+    public function compileIndexes($schema, $table): string
     {
         $label = (string) $table;
         $this->assertIdentifier($label);

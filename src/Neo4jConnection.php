@@ -612,7 +612,9 @@ final class Neo4jConnection extends Connection
     #[\Override]
     protected function getDefaultSchemaGrammar()
     {
-        return $this->withTablePrefix(new Neo4jSchemaGrammar());
+        // Connection::withTablePrefix() was removed in Laravel 12.x; seed the prefix
+        // on the grammar directly (works on every supported Laravel version).
+        return (new Neo4jSchemaGrammar())->setTablePrefix($this->tablePrefix);
     }
 
     /**
@@ -678,9 +680,11 @@ final class Neo4jConnection extends Connection
     public function setTablePrefix($prefix): static
     {
         $this->tablePrefix = $prefix;
-        $this->getQueryGrammar()->setTablePrefix($prefix);
 
-        if ($this->schemaGrammar !== null) {
+        // Only the schema grammar uses the prefix (as a label prefix). Laravel 12.x
+        // (late) / 13 query grammars delegate setTablePrefix() back to a connection
+        // this driver never injects, so it is deliberately not forwarded there.
+        if ($this->schemaGrammar instanceof Neo4jSchemaGrammar) {
             $this->schemaGrammar->setTablePrefix($prefix);
         }
 
