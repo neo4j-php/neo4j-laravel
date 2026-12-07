@@ -3,10 +3,15 @@
 namespace Neo4j\Neo4jLaravel;
 
 use Closure;
+use Illuminate\Contracts\Database\Query\Expression;
+use Illuminate\Contracts\Support\Arrayable;
+use Illuminate\Database\Connection;
 use Illuminate\Database\Eloquent\Builder as EloquentBuilder;
 use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Database\Query\Builder;
+use Illuminate\Support\Stringable;
 use InvalidArgumentException;
+use Laudis\Neo4j\Contracts\CypherSequence;
 use RuntimeException;
 
 /**
@@ -18,9 +23,16 @@ final class Neo4jQueryBuilder extends Builder
     public ?string $vectorIndex = null;
 
     /**
-     * Graph relationships to include in MATCH as first-class Cypher relationships.
+     * Similarity function used when vector scores are computed per node
+     * (filtered and unlimited searches). Must match the function of the vector
+     * index being searched. Null means 'cosine', the createVectorIndex() default.
      *
-     * Only a single relationship is supported for now.
+     * @var 'cosine'|'euclidean'|null
+     */
+    public ?string $vectorSimilarityFunction = null;
+
+    /**
+     * Graph relationships to include in MATCH as first-class Cypher relationships.
      *
      * @var list<array{
      *     type: string,
@@ -43,9 +55,34 @@ final class Neo4jQueryBuilder extends Builder
     }
 
     /**
+     * Set the similarity function used for per-node scoring in vector searches.
+     *
+     * Only needed for euclidean indexes; cosine is the default. Filtered and
+     * unlimited vector searches score nodes directly with
+     * vector.similarity.<function>(), so this must match the index configuration.
+     * A plain positive-limit search without other WHERE clauses uses the index,
+     * which applies its own similarity function.
+     *
+     * @param  'cosine'|'euclidean'  $function
+     */
+    public function useVectorSimilarityFunction(string $function): static
+    {
+        $function = strtolower($function);
+
+        if ($function !== 'cosine' && $function !== 'euclidean') {
+            throw new InvalidArgumentException("Unsupported vector similarity function: {$function}. Use cosine or euclidean.");
+        }
+
+        $this->vectorSimilarityFunction = $function;
+
+        return $this;
+    }
+
+    /**
      * Match a Neo4j relationship between the from() node and a related label.
      *
-     * Only one relationship per query is supported (call this once).
+     * Additional calls append another pattern that shares the from() node (`n`).
+     * Aliases must stay distinct across every pattern on the query.
      *
      * Direction can be encoded on the type string (no marker means undirected):
      *   'Bar2' / ':Bar2'   -> (n)-[r:Bar2]-(related)   undirected
@@ -77,12 +114,6 @@ final class Neo4jQueryBuilder extends Builder
         Closure|string|null $relatedNodeAlias = null,
         ?Closure $constraints = null
     ): static {
-        if ($this->graphRelationships !== []) {
-            throw new RuntimeException(
-                'Only one matchRelationship() is supported per query; multiple relationships will come in a later release.'
-            );
-        }
-
         [$relationshipAlias, $relatedNodeAlias, $constraints] = $this->normalizeMatchRelationshipArgs(
             $relationshipAlias,
             $relatedNodeAlias,
@@ -128,6 +159,8 @@ final class Neo4jQueryBuilder extends Builder
      *       ['id' => 2],
      *       ['roles' => ['Neo']],
      *   );
+     *
+     * @api
      *
      * @param  array<string, mixed>  $fromKey
      * @param  array<string, mixed>  $toKey
@@ -192,6 +225,189 @@ final class Neo4jQueryBuilder extends Builder
     }
 
     /**
+     * Create many directed relationships in one statement.
+     *
+     * Bulk version of {@see insertRelationship()}: each row matches a from node
+     * (label of this builder) and a related node by property maps and CREATEs
+     * a relationship between them. Rows are sent as one `$rows` list parameter,
+     * so the Cypher is the same size for any number of rows. Rows whose nodes do
+     * not exist are skipped. Running it twice creates duplicate relationships;
+     * use {@see upsertRelationships()} to avoid that.
+     *
+     * Example:
+     *   DB::table('Person')->insertRelationships('ACTED_IN>', 'Movie', [
+     *       ['from' => ['id' => 1], 'to' => ['id' => 2], 'properties' => ['roles' => ['Neo']]],
+     *       ['from' => ['id' => 1], 'to' => ['id' => 3]],
+     *   ]);
+     *   // UNWIND $rows AS row MATCH (n:Person {id: row.from.id}), (related:Movie {id: row.to.id})
+     *   // CREATE (n)-[rel:ACTED_IN {roles: row.properties.roles}]->(related)
+     *
+     * Every row must use the same from, to and properties keys.
+     *
+     * @param  list<array{from: array<string, mixed>, to: array<string, mixed>, properties?: array<string, mixed>}>  $rows
+     * @return int Relationships created plus properties set.
+     */
+    public function insertRelationships(string $relationshipType, string $relatedNodeLabel, array $rows): int
+    {
+        return $this->writeRelationshipRows('insertRelationships', 'create', $relationshipType, $relatedNodeLabel, $rows);
+    }
+
+    /**
+     * Create or update many directed relationships in one statement.
+     *
+     * Like {@see insertRelationships()}, but MERGEs the relationship instead of
+     * creating it, so running it again does not create duplicates. Properties
+     * are set on new and existing relationships alike.
+     *
+     * Example:
+     *   DB::table('Job')->upsertRelationships('USES_CONNECTION>', 'QueueConnection', [
+     *       ['from' => ['key' => 'App\Jobs\SendInvoice'], 'to' => ['key' => 'redis'], 'properties' => ['queue' => 'mail']],
+     *   ]);
+     *   // UNWIND $rows AS row MATCH (n:Job {key: row.from.key}), (related:QueueConnection {key: row.to.key})
+     *   // MERGE (n)-[rel:USES_CONNECTION]->(related) SET rel.queue = row.properties.queue
+     *
+     * @api
+     *
+     * @param  list<array{from: array<string, mixed>, to: array<string, mixed>, properties?: array<string, mixed>}>  $rows
+     * @return int Relationships created plus properties set.
+     */
+    public function upsertRelationships(string $relationshipType, string $relatedNodeLabel, array $rows): int
+    {
+        return $this->writeRelationshipRows('upsertRelationships', 'merge', $relationshipType, $relatedNodeLabel, $rows);
+    }
+
+    /**
+     * Replace the relationships of many nodes in one statement, without deleting any node.
+     *
+     * For every from node in $rows, relationships of this type to $relatedNodeLabel
+     * nodes that are not listed are deleted, and the listed ones are MERGEd (kept
+     * when they already exist, so their other properties are not reset). From nodes
+     * that are not in $rows are left alone; use {@see deleteRelationships()} to
+     * clear a node's relationships completely.
+     *
+     * Example:
+     *   DB::table('Job')->syncRelationships('USES_CONNECTION>', 'QueueConnection', [
+     *       ['from' => ['key' => 'App\Jobs\SendInvoice'], 'to' => ['key' => 'sqs']],
+     *   ]);
+     *   // SendInvoice now uses only sqs; its old redis relationship is deleted.
+     *
+     * @param  list<array{from: array<string, mixed>, to: array<string, mixed>, properties?: array<string, mixed>}>  $rows
+     * @return int Relationships created and deleted plus properties set.
+     */
+    public function syncRelationships(string $relationshipType, string $relatedNodeLabel, array $rows): int
+    {
+        return $this->writeRelationshipRows('syncRelationships', 'sync', $relationshipType, $relatedNodeLabel, $rows);
+    }
+
+    /**
+     * Delete many directed relationships in one statement, keeping the nodes.
+     *
+     * Rows with a `to` map delete only the relationship to that node; rows with
+     * just a `from` map delete all of that node's relationships of this type to
+     * $relatedNodeLabel nodes.
+     *
+     * Example:
+     *   DB::table('Person')->deleteRelationships('ACTED_IN>', 'Movie', [
+     *       ['from' => ['id' => 1], 'to' => ['id' => 2]],
+     *   ]);
+     *   DB::table('Person')->deleteRelationships('ACTED_IN>', 'Movie', [['from' => ['id' => 1]]]);
+     *
+     * @param  list<array{from: array<string, mixed>, to?: array<string, mixed>, properties?: array<string, mixed>}>  $rows
+     * @return int Relationships deleted.
+     */
+    public function deleteRelationships(string $relationshipType, string $relatedNodeLabel, array $rows): int
+    {
+        return $this->writeRelationshipRows('deleteRelationships', 'delete', $relationshipType, $relatedNodeLabel, $rows);
+    }
+
+    /**
+     * Insert or update many nodes in one statement.
+     *
+     * Same contract as Laravel's upsert(): nodes not found by their $uniqueBy
+     * properties are created with every column, existing ones only get the
+     * $update columns (all columns when null). Rows are sent as one list
+     * parameter instead of flattened bindings, so the Cypher is the same size
+     * for any number of rows.
+     *
+     * Example:
+     *   DB::table('Person')->upsert($rows, ['email'], ['name', 'age']);
+     *   // UNWIND $rows AS row MERGE (n:Person {email: row.email})
+     *   // ON CREATE SET n.name = row.name, n.age = row.age
+     *   // ON MATCH SET n.name = row.name, n.age = row.age
+     *
+     * @param  array<int|string, mixed>  $values
+     * @param  array<array-key, mixed>|string  $uniqueBy
+     * @param  array<int|string, mixed>|null  $update
+     */
+    #[\Override]
+    public function upsert(array $values, $uniqueBy, $update = null)
+    {
+        if ($values === []) {
+            return 0;
+        }
+
+        if ($update === []) {
+            return (int) $this->insert($values);
+        }
+
+        if (! is_array(reset($values))) {
+            $values = [$values];
+        }
+
+        /** @var list<array<string, mixed>> $values */
+        $values = array_values($values);
+        $uniqueBy = array_values((array) $uniqueBy);
+
+        if ($uniqueBy === []) {
+            throw new InvalidArgumentException('upsert() requires at least one uniqueBy property to MERGE nodes on.');
+        }
+
+        $columns = array_keys($values[0]);
+        sort($columns);
+
+        foreach ($uniqueBy as $column) {
+            if (! in_array($column, $columns, true)) {
+                throw new InvalidArgumentException("upsert() uniqueBy property [{$column}] is missing from the rows.");
+            }
+        }
+
+        $rows = [];
+        foreach ($values as $row) {
+            $keys = array_keys($row);
+            sort($keys);
+
+            if ($keys !== $columns) {
+                throw new InvalidArgumentException('upsert() rows must all have the same properties.');
+            }
+
+            foreach ($row as $column => $value) {
+                if ($value instanceof Expression) {
+                    throw new InvalidArgumentException("upsert() row values cannot be raw expressions ([{$column}]).");
+                }
+            }
+
+            $rows[] = $this->connection instanceof Connection ? $this->connection->prepareBindings($row) : $row;
+        }
+
+        $update ??= $columns;
+
+        $this->applyBeforeQueryCallbacks();
+
+        $bindings = ['rows' => $rows];
+        $parameter = 0;
+        foreach ($update as $key => $value) {
+            if (is_string($key) && ! $value instanceof Expression) {
+                $bindings['u'.$parameter++] = $value;
+            }
+        }
+
+        return $this->connection->affectingStatement(
+            $this->grammar->compileUpsert($this, $values, $uniqueBy, $update),
+            $bindings
+        );
+    }
+
+    /**
      * Keep whereIn subqueries as builders (same AST shape as whereExists) so the
      * grammar can emit Cypher COLLECT { } without shadowing the outer `n`.
      *
@@ -232,12 +448,14 @@ final class Neo4jQueryBuilder extends Builder
     }
 
     /**
-     * Filter by cosine similarity against a stored embedding property.
+     * Filter by similarity against a stored embedding property.
      *
-     * Same signature as Laravel 13's whereVectorSimilarTo(); this driver
-     * requires a precomputed embedding array (the app generates embeddings).
+     * Same signature as Laravel's whereVectorSimilarTo(). The vector may be:
+     *   - a list of floats (array, Collection, Arrayable, or Neo4j CypherSequence);
+     *   - a string, which is embedded via Laravel's Stringable::toEmbeddings macro
+     *     (registered by laravel/ai). This package does not depend on laravel/ai.
      *
-     * @param  array<int, float>  $vector
+     * @param  string|array<int, float>|Arrayable<int, float>|CypherSequence  $vector
      */
     public function whereVectorSimilarTo(
         $column,
@@ -245,17 +463,7 @@ final class Neo4jQueryBuilder extends Builder
         $minSimilarity = 0.6,
         $order = true
     ): static {
-        if (! is_array($vector) || $vector === []) {
-            throw new InvalidArgumentException(
-                'whereVectorSimilarTo() expects a non-empty embedding array; this driver does not generate embeddings.'
-            );
-        }
-
-        foreach ($vector as $component) {
-            if (! is_numeric($component)) {
-                throw new InvalidArgumentException('Embedding vectors must contain only numeric components.');
-            }
-        }
+        $vector = $this->normalizeEmbedding($vector);
 
         $this->wheres[] = [
             'type' => 'VectorSimilar',
@@ -264,13 +472,187 @@ final class Neo4jQueryBuilder extends Builder
             'order' => (bool) $order,
         ];
 
-        $this->addBinding(new VectorBinding(array_map(
-            static fn ($value): float => (float) $value,
-            array_values($vector)
-        )), 'where');
+        $this->addBinding(new VectorBinding($vector), 'where');
         $this->addBinding((float) $minSimilarity, 'where');
 
         return $this;
+    }
+
+    /**
+     * Convert a search input into a validated list of float components.
+     *
+     * @return list<float>
+     */
+    private function normalizeEmbedding(mixed $vector): array
+    {
+        // Collections implement __toString(), so list-like values are checked first.
+        if ($this->isListLike($vector)) {
+            $vector = $vector->toArray();
+        } elseif (is_string($vector) || $vector instanceof \Stringable) {
+            $vector = $this->embedText((string) $vector);
+        }
+
+        if ($this->isListLike($vector)) {
+            $vector = $vector->toArray();
+        }
+
+        if (! is_array($vector) || $vector === []) {
+            throw new InvalidArgumentException(
+                'whereVectorSimilarTo() expects a non-empty embedding, a string to embed, or a list of numbers.'
+            );
+        }
+
+        foreach ($vector as $component) {
+            if (! is_numeric($component) || ! is_finite((float) $component)) {
+                throw new InvalidArgumentException('Embedding vectors must contain only finite numeric components.');
+            }
+        }
+
+        return array_map(
+            static fn ($value): float => (float) $value,
+            array_values($vector)
+        );
+    }
+
+    private function isListLike(mixed $value): bool
+    {
+        return $value instanceof Arrayable || $value instanceof CypherSequence;
+    }
+
+    /**
+     * Embed raw text through Laravel's Stringable::toEmbeddings macro.
+     *
+     * The macro is registered by laravel/ai. Without it there is no embedding
+     * provider, so this method fails instead of guessing an embedding.
+     */
+    private function embedText(string $text): mixed
+    {
+        if (! Stringable::hasMacro('toEmbeddings')) {
+            throw new InvalidArgumentException(
+                'String vector searches need the Stringable::toEmbeddings macro, which laravel/ai registers. '
+                .'Install and configure laravel/ai, or pass an embedding array to whereVectorSimilarTo().'
+            );
+        }
+
+        /** @psalm-suppress UndefinedMagicMethod */
+        return (new Stringable($text))->toEmbeddings(cache: true);
+    }
+
+    /**
+     * @param  'create'|'merge'|'sync'|'delete'  $mode
+     * @param  array<array-key, mixed>  $rows
+     */
+    private function writeRelationshipRows(
+        string $method,
+        string $mode,
+        string $relationshipType,
+        string $relatedNodeLabel,
+        array $rows
+    ): int {
+        if ($rows === []) {
+            return 0;
+        }
+
+        if ($this->graphRelationships !== []) {
+            throw new RuntimeException("{$method}() cannot be combined with matchRelationship().");
+        }
+
+        if (! $this->connection instanceof Neo4jConnection) {
+            throw new RuntimeException("{$method}() requires a Neo4j connection.");
+        }
+
+        $parsed = $this->parseRelationshipType($relationshipType);
+
+        if ($parsed['direction'] === 'both') {
+            throw new InvalidArgumentException(
+                "{$method}() requires a directed type (e.g. ACTED_IN> or <ACTED_IN)."
+            );
+        }
+
+        $shape = null;
+        $prepared = [];
+
+        foreach ($rows as $row) {
+            if (! is_array($row) || array_diff(array_keys($row), ['from', 'to', 'properties']) !== []) {
+                throw new InvalidArgumentException("{$method}() rows must be arrays with from, to and properties keys only.");
+            }
+
+            $rowShape = [];
+            $preparedRow = [];
+
+            foreach (['from', 'to', 'properties'] as $part) {
+                $map = $row[$part] ?? [];
+
+                if (! is_array($map)) {
+                    throw new InvalidArgumentException("{$method}() row {$part} must be a property map.");
+                }
+
+                foreach ($map as $property => $value) {
+                    if ($value instanceof Expression) {
+                        throw new InvalidArgumentException("{$method}() values cannot be raw expressions ({$part}.{$property}).");
+                    }
+                }
+
+                $keys = array_keys($map);
+                sort($keys);
+                $rowShape[$part] = $keys;
+
+                if ($map !== []) {
+                    $preparedRow[$part] = $this->connection->prepareBindings($map);
+                }
+            }
+
+            if ($rowShape['from'] === []) {
+                throw new InvalidArgumentException("{$method}() rows require a non-empty from property map.");
+            }
+
+            if ($mode === 'delete') {
+                if ($rowShape['properties'] !== []) {
+                    throw new InvalidArgumentException('deleteRelationships() rows do not accept properties.');
+                }
+            } elseif ($rowShape['to'] === []) {
+                throw new InvalidArgumentException("{$method}() rows require a non-empty to property map.");
+            }
+
+            $shape ??= $rowShape;
+
+            if ($rowShape !== $shape) {
+                throw new InvalidArgumentException("{$method}() rows must all use the same from, to and properties keys.");
+            }
+
+            $prepared[] = $preparedRow;
+        }
+
+        if ($mode === 'sync') {
+            /** @var list<array{from: array<string, mixed>, to: array<string, mixed>, properties?: array<string, mixed>}> $prepared */
+            $groups = [];
+
+            foreach ($prepared as $row) {
+                $from = $row['from'];
+                ksort($from);
+                $group = serialize($from);
+                $groups[$group] ??= ['from' => $row['from'], 'targets' => []];
+                unset($row['from']);
+                $groups[$group]['targets'][] = $row;
+            }
+
+            $prepared = array_values($groups);
+        }
+
+        $this->applyBeforeQueryCallbacks();
+
+        /** @var Neo4jQueryGrammar $grammar */
+        $grammar = $this->grammar;
+        $cypher = $grammar->compileRelationshipRows($this, [
+            'type' => $parsed['type'],
+            'related' => $relatedNodeLabel,
+            'direction' => $parsed['direction'],
+            'fromColumns' => $shape['from'],
+            'toColumns' => $shape['to'],
+            'propertyColumns' => $shape['properties'],
+        ], $mode);
+
+        return $this->connection->affectingRelationshipStatement($cypher, ['rows' => $prepared]);
     }
 
     /**
@@ -353,6 +735,16 @@ final class Neo4jQueryBuilder extends Builder
             throw new InvalidArgumentException(
                 "Relationship and related-node aliases collide ({$relationshipAlias}); pass distinct aliases."
             );
+        }
+
+        foreach ($this->graphRelationships as $existing) {
+            foreach ([$relationshipAlias, $relatedNodeAlias] as $alias) {
+                if ($alias === $existing['relationship'] || $alias === $existing['relatedAlias']) {
+                    throw new InvalidArgumentException(
+                        "matchRelationship() alias \"{$alias}\" is already used; pass distinct aliases."
+                    );
+                }
+            }
         }
     }
 

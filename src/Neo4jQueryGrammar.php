@@ -29,7 +29,8 @@ use WikibaseSolutions\CypherDSL\Types\PropertyTypes\BooleanType;
  *                        and a distinct join alias. The same label cannot be joined
  *                        twice under different aliases
  *   - matchRelationship(type, relatedLabel) -> MATCH (n:Label)-[rel:Type]-(related:Related)
- *     (single relationship; direction markers Type> / <Type; optional WHERE-only related-node closure)
+ *     (direction markers Type> / <Type; optional WHERE-only related-node closure;
+ *      further calls add patterns that share n)
  *     Default RETURN is n (select rel/related explicitly for graph rows)
  *     With a relationship MATCH, count(*) -> count(n) counts paths (not distinct nodes)
  *   - insertRelationship() -> MATCH nodes by property maps + CREATE directed relationship
@@ -37,7 +38,10 @@ use WikibaseSolutions\CypherDSL\Types\PropertyTypes\BooleanType;
  *   - select(columns)  -> RETURN n.col, ... (including `as` aliases / table.*)
  *   - where (Basic, Null, NotNull, In, NotIn, Between/NotBetween, Nested,
  *            Column, raw, Date, Time, Day, Month, Year)
- *   - whereVectorSimilarTo -> CALL db.index.vector.queryNodes
+ *   - whereVectorSimilarTo -> CALL db.index.vector.queryNodes when there are no other WHERE
+ *     clauses and a limit is set (k = limit + offset is exact). Otherwise MATCH + WHERE with
+ *     vector.similarity.cosine|euclidean() scoring (exact; cost is a label scan). The same
+ *     boolean chain is kept, and limit(0) returns no rows while an omitted limit is unlimited.
  *   - aggregates, exists()
  *   - groupBy / having (basic; not combined with joins / relationships yet)
  *   - orderBy -> ORDER BY
@@ -60,7 +64,7 @@ final class Neo4jQueryGrammar extends Grammar
 
     public function __construct()
     {
-        // Connection may be injected via setConnection() on Laravel 11+.
+        // Connection may be injected via setConnection() on Laravel 12+.
     }
 
     /**
@@ -352,7 +356,13 @@ final class Neo4jQueryGrammar extends Grammar
         }
 
         if ($relationships !== []) {
-            return $this->compileRelationshipMatchPrefix($from['name'], $relationships[0]);
+            $patterns = [];
+
+            foreach ($relationships as $index => $relationship) {
+                $patterns[] = $this->compileRelationshipPattern($from['name'], $relationship, $index === 0);
+            }
+
+            return 'MATCH '.implode(', ', $patterns);
         }
 
         $patterns = ['(n:'.$from['name'].')'];
@@ -379,25 +389,23 @@ final class Neo4jQueryGrammar extends Grammar
      *     direction?: 'both'|'out'|'in'
      * }  $relationship
      */
-    private function compileRelationshipMatchPrefix(string $fromLabel, array $relationship): string
+    private function compileRelationshipPattern(string $fromLabel, array $relationship, bool $labelFromNode): string
     {
         $this->assertIdentifier($relationship['type']);
         $this->assertIdentifier($relationship['relationship']);
         $this->assertIdentifier($relationship['relatedAlias']);
         $this->assertLabel($relationship['related']);
 
-        $left = "(n:{$fromLabel})";
+        $left = $labelFromNode ? "(n:{$fromLabel})" : '(n)';
         $rel = "[{$relationship['relationship']}:{$relationship['type']}]";
         $related = "({$relationship['relatedAlias']}:{$relationship['related']})";
         $direction = $relationship['direction'] ?? 'both';
 
-        $pattern = match ($direction) {
+        return match ($direction) {
             'out' => "{$left}-{$rel}->{$related}",
             'in' => "{$left}<-{$rel}-{$related}",
             default => "{$left}-{$rel}-{$related}",
         };
-
-        return 'MATCH '.$pattern;
     }
 
     /**
@@ -1441,14 +1449,30 @@ final class Neo4jQueryGrammar extends Grammar
         return false;
     }
 
+    /**
+     * Compile whereVectorSimilarTo() into one of two shapes.
+     *
+     * Index path: a plain vector search with a limit and no other WHERE clauses.
+     * db.index.vector.queryNodes() returns the top k neighbours and k = limit + offset
+     * is exact, because nothing is filtered after the index.
+     *
+     * Scan path: filtered or unlimited searches. Nodes are filtered first, then scored
+     * with vector.similarity.<function>(). Neo4j's index cannot apply WHERE clauses
+     * before it picks its k candidates, so this path is exact at the cost of a label scan.
+     */
     private function compileVectorSelect(Builder $query): string
     {
+        if (! empty($query->joins)) {
+            throw new RuntimeException('Joins cannot be combined with whereVectorSimilarTo().');
+        }
+
         $variables = $this->compileVariableMap($query);
         $vectorWhere = null;
         $vectorParameter = null;
         $minSimilarityParameter = null;
-        $extraFilters = [];
+        $entries = [];
 
+        // Compile wheres in their original order so $pN names match getBindings().
         foreach ($query->wheres ?? [] as $where) {
             if (($where['type'] ?? null) === 'VectorSimilar') {
                 if ($vectorWhere !== null) {
@@ -1458,39 +1482,170 @@ final class Neo4jQueryGrammar extends Grammar
                 $vectorWhere = $where;
                 $vectorParameter = $this->nextParameterName();
                 $minSimilarityParameter = $this->nextParameterName();
+                $entries[] = ['where' => $where, 'clause' => null];
 
                 continue;
             }
 
-            $extraFilters[] = $this->compileWhereClause($where, $variables)->toQuery();
+            $entries[] = ['where' => $where, 'clause' => $this->compileWhereClause($where, $variables)];
         }
 
         if ($vectorWhere === null || $vectorParameter === null || $minSimilarityParameter === null) {
             throw new RuntimeException('Vector similarity query is missing a whereVectorSimilarTo() clause.');
         }
 
-        $column = $this->propertyName((string) $vectorWhere['column']);
-        $index = $this->vectorIndexName($query, $column);
-        $limit = max(1, (int) ($query->limit ?? 10));
+        $limit = $query->limit;
         $offset = (int) ($query->offset ?? 0);
-        $k = $limit + $offset;
+        $orderByScore = ! empty($vectorWhere['order']);
+        $otherEntries = array_values(array_filter(
+            $entries,
+            static fn (array $entry): bool => ($entry['where']['type'] ?? null) !== 'VectorSimilar',
+        ));
 
-        $filters = ["score >= \${$minSimilarityParameter}"];
-        foreach ($extraFilters as $filter) {
-            $filters[] = $filter;
+        if ($otherEntries === [] && $limit !== null) {
+            return $this->compileVectorIndexSelect(
+                $query,
+                $vectorWhere,
+                $vectorParameter,
+                $minSimilarityParameter,
+                (int) $limit,
+                $offset,
+                $orderByScore,
+            );
         }
 
+        return $this->compileVectorScanSelect(
+            $query,
+            $entries,
+            $vectorWhere,
+            $vectorParameter,
+            $minSimilarityParameter,
+            $offset,
+            $orderByScore,
+        );
+    }
+
+    /**
+     * @param  array<string, mixed>  $vectorWhere
+     */
+    private function compileVectorIndexSelect(
+        Builder $query,
+        array $vectorWhere,
+        string $vectorParameter,
+        string $minSimilarityParameter,
+        int $limit,
+        int $offset,
+        bool $orderByScore,
+    ): string {
+        $variables = $this->compileVariableMap($query);
+        $column = $this->propertyName((string) $vectorWhere['column']);
+        $index = $this->vectorIndexName($query, $column);
+        // Index search requires k >= 1. limit(0) still returns no rows through LIMIT 0.
+        $k = max(1, $limit + $offset);
+
         $cypher = sprintf(
-            'CALL db.index.vector.queryNodes(\'%s\', %d, $%s) YIELD node AS n, score WHERE %s RETURN %s',
+            'CALL db.index.vector.queryNodes(\'%s\', %d, $%s) YIELD node AS n, score WHERE score >= $%s RETURN %s',
             $index,
             $k,
             $vectorParameter,
-            implode(' AND ', $filters),
-            $this->compileVectorReturn($query)
+            $minSimilarityParameter,
+            $this->compileVectorReturn($query, $variables)
         );
 
-        if (! empty($vectorWhere['order'])) {
-            $cypher .= ' ORDER BY score DESC';
+        return $cypher.$this->compileVectorTail($query, $orderByScore ? 'score DESC' : null, $offset, $limit);
+    }
+
+    /**
+     * @param  array<int, array{where: array<string, mixed>, clause: BooleanType|null}>  $entries
+     * @param  array<string, mixed>  $vectorWhere
+     */
+    private function compileVectorScanSelect(
+        Builder $query,
+        array $entries,
+        array $vectorWhere,
+        string $vectorParameter,
+        string $minSimilarityParameter,
+        int $offset,
+        bool $orderByScore,
+    ): string {
+        $variables = $this->compileVariableMap($query);
+        $function = $this->vectorSimilarityFunction($query);
+        $property = $this->compileColumn((string) $vectorWhere['column'], $variables)->toQuery();
+        // Guard like the index does: only float lists of the query's dimension are scored.
+        // Anything else is null instead of failing the whole query (Neo4j raises an error
+        // for a dimension mismatch, while the index silently skips those nodes).
+        $score = sprintf(
+            'CASE WHEN %1$s IS :: LIST<FLOAT NOT NULL> THEN CASE WHEN size(%1$s) = size($%2$s) '
+                .'THEN vector.similarity.%3$s(%1$s, $%2$s) END END',
+            $property,
+            $vectorParameter,
+            $function,
+        );
+        $limit = $query->limit;
+
+        // A where chain that is only AND can filter before scoring. Once an OR is
+        // present, scores must stay in one WHERE chain so OR branches keep their meaning.
+        $hasOr = false;
+        foreach (array_slice($entries, 1) as $entry) {
+            if (strtolower((string) ($entry['where']['boolean'] ?? 'and')) === 'or') {
+                $hasOr = true;
+
+                break;
+            }
+        }
+
+        $scoreCondition = Query::rawExpression("score >= \${$minSimilarityParameter}");
+        $vectorEntry = ['where' => $vectorWhere, 'clause' => $scoreCondition];
+
+        if ($hasOr) {
+            $preFilter = null;
+            // The entries always include the vector clause, so the fallback is never used.
+            $postFilter = $this->foldWhereEntries(array_map(
+                static fn (array $entry): array => ($entry['where']['type'] ?? null) === 'VectorSimilar'
+                    ? $vectorEntry
+                    : $entry,
+                $entries,
+            )) ?? $scoreCondition;
+        } else {
+            $preFilter = $this->foldWhereEntries(array_values(array_filter(
+                $entries,
+                static fn (array $entry): bool => ($entry['where']['type'] ?? null) !== 'VectorSimilar',
+            )));
+            $postFilter = $scoreCondition;
+        }
+
+        $cypher = $this->compileMatchPrefix($query);
+
+        if ($preFilter !== null) {
+            $cypher .= ' '.Query::new()->where($preFilter)->build();
+        }
+
+        $cypher .= " WITH n, {$score} AS score";
+        $cypher .= ' '.Query::new()->where($postFilter)->build();
+
+        $cypher .= ' RETURN '.$this->compileVectorReturn($query, $variables);
+
+        // Nodes with a missing embedding can match an OR branch with a null score.
+        // coalesce keeps them after every scored node in descending order.
+        return $cypher.$this->compileVectorTail(
+            $query,
+            $orderByScore ? 'coalesce(score, -1.0) DESC' : null,
+            $offset,
+            $limit,
+        );
+    }
+
+    /**
+     * ORDER BY, SKIP and LIMIT shared by both vector shapes.
+     *
+     * A null $limit means unlimited and emits no LIMIT clause.
+     */
+    private function compileVectorTail(Builder $query, ?string $scoreOrder, int $offset, ?int $limit): string
+    {
+        $cypher = '';
+
+        if ($scoreOrder !== null) {
+            $cypher .= ' ORDER BY '.$scoreOrder;
         } else {
             $orders = $this->compileOrders($query, $query->orders ?? []);
             if ($orders !== '') {
@@ -1502,29 +1657,59 @@ final class Neo4jQueryGrammar extends Grammar
             $cypher .= ' SKIP '.$offset;
         }
 
-        return $cypher.' LIMIT '.$limit;
+        if ($limit !== null) {
+            $cypher .= ' LIMIT '.$limit;
+        }
+
+        return $cypher;
     }
 
-    private function compileVectorReturn(Builder $query): string
+    /**
+     * Fold ordered where entries into one boolean expression, using each entry's
+     * boolean the same way compileWhereExpression() does.
+     *
+     * @param  array<int, array{where: array<string, mixed>, clause: BooleanType|null}>  $entries
+     */
+    private function foldWhereEntries(array $entries): ?BooleanType
     {
-        $columns = $query->columns ?? null;
-        $distinct = $query->distinct ? 'DISTINCT ' : '';
+        $expression = null;
 
-        if ($columns === null || $columns === [] || $columns === ['*']) {
-            return $distinct.'n, score';
-        }
+        foreach ($entries as $entry) {
+            $clause = $entry['clause'];
 
-        $parts = [];
-        foreach ($columns as $column) {
-            if (! is_string($column) || $column === '*') {
-                return $distinct.'n, score';
+            if ($clause === null) {
+                throw new RuntimeException('Internal error: where clause was not compiled.');
             }
-            $parts[] = $this->compileColumn($column)->toQuery();
+
+            if ($expression === null) {
+                $expression = $clause;
+
+                continue;
+            }
+
+            $expression = strtolower((string) ($entry['where']['boolean'] ?? 'and')) === 'or'
+                ? $expression->or($clause)
+                : $expression->and($clause);
         }
 
-        $parts[] = 'score';
+        return $expression;
+    }
 
-        return $distinct.implode(', ', $parts);
+    private function vectorSimilarityFunction(Builder $query): string
+    {
+        $function = $query instanceof Neo4jQueryBuilder ? $query->vectorSimilarityFunction : null;
+
+        return $function === 'euclidean' ? 'euclidean' : 'cosine';
+    }
+
+    /**
+     * RETURN list for vector queries: the normal select list plus the similarity score.
+     *
+     * @param  array<string, string>  $variables
+     */
+    private function compileVectorReturn(Builder $query, array $variables): string
+    {
+        return $this->compileReturnClause($query, $variables).', score';
     }
 
     private function vectorIndexName(Builder $query, string $column): string
@@ -1543,7 +1728,9 @@ final class Neo4jQueryGrammar extends Grammar
             return $hint->index;
         }
 
-        $from = strtolower(str_replace(':', '_', (string) $query->from));
+        // from() may carry an alias ("Document as d"); the index belongs to the label.
+        $label = $this->parseTableName($query->from)['name'];
+        $from = strtolower(str_replace(':', '_', $label));
         $name = $from.'_'.$column;
         $this->assertIdentifier($name);
 
@@ -1671,6 +1858,66 @@ final class Neo4jQueryGrammar extends Grammar
     }
 
     /**
+     * Compile a bulk upsert as a single UNWIND + MERGE statement.
+     *
+     * Rows travel as one `$rows` list parameter (see {@see Neo4jQueryBuilder::upsert()}),
+     * so the Cypher does not grow with the number of rows. New nodes get every column;
+     * nodes matched on $uniqueBy only get the $update columns. String-keyed $update
+     * entries assign a raw expression or a bound value (`$u0`, `$u1`, …).
+     *
+     * @param  list<array<string, mixed>>  $values
+     * @param  list<string>  $uniqueBy
+     * @param  array<int|string, mixed>  $update
+     */
+    #[\Override]
+    public function compileUpsert(Builder $query, array $values, array $uniqueBy, array $update)
+    {
+        $label = $this->compileLabel($query->from);
+        $columns = array_keys($values[0] ?? []);
+
+        $merge = [];
+        foreach ($uniqueBy as $column) {
+            $this->assertIdentifier($column);
+            $merge[] = "{$column}: row.{$column}";
+        }
+
+        $onCreate = [];
+        foreach (array_diff($columns, $uniqueBy) as $column) {
+            $this->assertIdentifier($column);
+            $onCreate[] = "n.{$column} = row.{$column}";
+        }
+
+        $onMatch = [];
+        $parameter = 0;
+        foreach ($update as $key => $value) {
+            if (is_int($key)) {
+                $column = (string) $value;
+                $this->assertIdentifier($column);
+                if (! in_array($column, $uniqueBy, true)) {
+                    $onMatch[] = "n.{$column} = row.{$column}";
+                }
+
+                continue;
+            }
+
+            $this->assertIdentifier($key);
+            $onMatch[] = "n.{$key} = ".($this->isExpression($value) ? $this->getValue($value) : '$u'.$parameter++);
+        }
+
+        $cypher = 'UNWIND $rows AS row MERGE (n:'.$label.' {'.implode(', ', $merge).'})';
+
+        if ($onCreate !== []) {
+            $cypher .= ' ON CREATE SET '.implode(', ', $onCreate);
+        }
+
+        if ($onMatch !== []) {
+            $cypher .= ' ON MATCH SET '.implode(', ', $onMatch);
+        }
+
+        return $cypher;
+    }
+
+    /**
      * Compile MATCH + CREATE for a directed relationship between two existing nodes.
      *
      * @param  array{
@@ -1711,6 +1958,83 @@ final class Neo4jQueryGrammar extends Grammar
         };
 
         return "MATCH {$fromNode}, {$relatedNode} CREATE {$create}";
+    }
+
+    /**
+     * Compile a bulk relationship write as a single UNWIND statement over `$rows`.
+     *
+     * - create: MATCH both nodes, CREATE the relationship with its properties.
+     * - merge:  MATCH both nodes, MERGE the relationship, SET its properties.
+     * - sync:   rows are grouped per from node (`{from, targets: [{to, properties}]}`);
+     *           relationships to unlisted nodes are deleted, listed ones are MERGEd.
+     * - delete: DELETE the matched relationships (to every related node when
+     *           there are no to columns); nodes are never deleted.
+     *
+     * @param  array{
+     *     type: string,
+     *     related: string,
+     *     direction: 'out'|'in',
+     *     fromColumns: list<string>,
+     *     toColumns: list<string>,
+     *     propertyColumns: list<string>
+     * }  $relationship
+     * @param  'create'|'merge'|'sync'|'delete'  $mode
+     */
+    public function compileRelationshipRows(Builder $query, array $relationship, string $mode): string
+    {
+        $from = $this->compileLabel($query->from);
+        $type = $relationship['type'];
+        $related = $relationship['related'];
+        $this->assertIdentifier($type);
+        $this->assertLabel($related);
+
+        $edge = static fn (string $variable, string $target, string $properties = ''): string => $relationship['direction'] === 'out'
+            ? "(n)-[{$variable}:{$type}{$properties}]->({$target})"
+            : "(n)<-[{$variable}:{$type}{$properties}]-({$target})";
+
+        $source = $mode === 'sync' ? 'target' : 'row';
+        $relatedNode = $relationship['toColumns'] === []
+            ? "related:{$related}"
+            : "related:{$related} ".$this->compileRowPropertyMap($relationship['toColumns'], "{$source}.to");
+        $properties = [];
+        foreach ($relationship['propertyColumns'] as $column) {
+            $this->assertIdentifier($column);
+            $properties[$column] = "{$source}.properties.{$column}";
+        }
+        $set = $properties === []
+            ? ''
+            : ' SET '.implode(', ', array_map(static fn (string $column, string $value): string => "rel.{$column} = {$value}", array_keys($properties), $properties));
+
+        $cypher = "UNWIND \$rows AS row MATCH (n:{$from} ".$this->compileRowPropertyMap($relationship['fromColumns'], 'row.from').')';
+
+        return match ($mode) {
+            'create' => $cypher." MATCH ({$relatedNode}) CREATE ".$edge(
+                'rel',
+                'related',
+                $properties === [] ? '' : ' '.$this->compileRowPropertyMap($relationship['propertyColumns'], 'row.properties')
+            ),
+            'merge' => $cypher." MATCH ({$relatedNode}) MERGE ".$edge('rel', 'related').$set,
+            'sync' => $cypher.' OPTIONAL MATCH '.$edge('stale', "other:{$related}")
+                .' WHERE NOT any(target IN row.targets WHERE '
+                .implode(' AND ', array_map(static fn (string $column): string => "other.{$column} = target.to.{$column}", $relationship['toColumns']))
+                .') DELETE stale WITH DISTINCT n, row UNWIND row.targets AS target'
+                ." MATCH ({$relatedNode}) MERGE ".$edge('rel', 'related').$set,
+            'delete' => $cypher.' MATCH '.$edge('rel', $relatedNode).' DELETE rel',
+        };
+    }
+
+    /**
+     * @param  list<string>  $columns
+     */
+    private function compileRowPropertyMap(array $columns, string $source): string
+    {
+        $pairs = [];
+        foreach ($columns as $column) {
+            $this->assertIdentifier($column);
+            $pairs[] = "{$column}: {$source}.{$column}";
+        }
+
+        return '{'.implode(', ', $pairs).'}';
     }
 
     /**
