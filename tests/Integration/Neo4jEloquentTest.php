@@ -329,6 +329,31 @@ final class Neo4jEloquentTest extends TestCase
         );
     }
 
+    public function testEloquentWithCountSurvivesCursorPaginationPastTheFirstPage(): void
+    {
+        $ada = User::create(['name' => 'Ada']);
+        $alan = User::create(['name' => 'Alan']);
+        User::create(['name' => 'Grace']);
+        $ada->posts()->create(['title' => 'First']);
+        $ada->posts()->create(['title' => 'Second']);
+
+        // Laravel reads the column list to find the cursor column on page 2+.
+        $first = User::withCount('posts')->orderBy('name')->orderBy('id')->cursorPaginate(2);
+
+        self::assertSame(['Ada', 'Alan'], collect($first->items())->pluck('name')->all());
+        self::assertSame(2, $first->items()[0]->posts_count);
+        self::assertTrue($first->hasMorePages());
+
+        $second = User::withCount('posts')
+            ->orderBy('name')
+            ->orderBy('id')
+            ->cursorPaginate(2, ['*'], 'cursor', $first->nextCursor());
+
+        self::assertSame(['Grace'], collect($second->items())->pluck('name')->all());
+        self::assertSame(0, $second->items()[0]->posts_count);
+        self::assertFalse($second->hasMorePages());
+    }
+
     public function testEloquentWhereHasAndDoesntHaveOnBelongsToMany(): void
     {
         $ada = User::create(['name' => 'Ada']);
