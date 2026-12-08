@@ -61,6 +61,7 @@ You can always talk to Neo4j with [`laudis/neo4j-php-client`](https://github.com
 | --- | --- |
 | Raw Cypher | `select()`, `statement()`, `insert()`, `update()`, `delete()` with named parameters |
 | Query builder | `DB::connection('neo4j')->table('Person')->where(...)->get()` compiles to Cypher |
+| Query builder joins | `join()`, `leftJoin()`, `rightJoin()` compile to Cypher `MATCH` / `OPTIONAL MATCH` |
 | Bulk upsert | `table(...)->upsert(...)` as a single `UNWIND` + `MERGE` statement |
 | Vector search | `createVectorIndex()`, `whereVectorSimilarTo()`, optional `useVectorIndex()` |
 
@@ -335,6 +336,48 @@ DB::connection('neo4j')->table('Person')->upsert(
     ['name']
 );
 ```
+
+### Query builder joins
+
+Laravel-style joins on the Neo4j connection compile to multi-node Cypher:
+
+| Laravel | Cypher |
+|---------|--------|
+| `join()` / `crossJoin()` | `MATCH (n:Label), (join:JoinLabel)` + equality `WHERE` |
+| `leftJoin()` | `MATCH (n) OPTIONAL MATCH (join) WHERE <ON>` |
+| `rightJoin()` | `MATCH (join) OPTIONAL MATCH (n) WHERE <ON>` |
+
+Query `where()` clauses after an outer join are applied after `WITH`, matching SQL
+post-join filter semantics (a filter on the optional side can drop unmatched rows).
+
+```php
+DB::connection('neo4j')
+    ->table('Role')
+    ->leftJoin('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+    ->select(['Role.*', 'RoleUser.user_id as pivot_user_id'])
+    ->get();
+```
+
+Current limits:
+
+- Multiple `leftJoin`s (and `leftJoin` mixed with inner `join`) are supported
+- A `rightJoin` cannot be combined with other joins, and a query may use only one of them
+- Full outer joins are not supported
+- `groupBy` / `having` cannot be combined with joins yet
+- Each join needs its own Cypher variable. Aliasing a join as `n` or reusing an alias for a different label throws. This applies to plain `join()` too, because those queries would otherwise compile to the wrong Cypher
+- A self-join follows SQL naming and needs an alias on at least one side. `from('User')->leftJoin('User as manager', 'User.manager_id', '=', 'manager.id')`: `User` is the driving node. `from('User as u')->leftJoin('User', 'u.id', '=', 'User.manager_id')`: `u` is the driving node and `User` is the joined one. `from('User')->join('User', ...)` is ambiguous and throws
+- `whereHas()`, `has()`, `doesntHave()` and `withCount()` work on Eloquent relations, including self-referential ones (a model relating to its own table) and `belongsToMany` pivots. Inside those subqueries only inner joins are supported, and `withCount()` only counts: `withSum()`, `withAvg()`, `withMin()`, `withMax()` and `withExists()` throw, as does combining `withCount()` with `groupBy`, `having` or `whereVectorSimilarTo()`. `orderBy()` on a `withCount()` alias or an `as` alias orders by the returned value
+- Queries with only `join()` / `crossJoin()` keep their original behaviour: repeating an identical join (same alias and label) is emitted once, and the same label may be joined under different aliases (`User as member` and `User as owner`), in which case the bare label (`User.active`) refers to the last one
+- When one join of a label is unaliased (`join('User', ...)`), the bare label always refers to that join, as in SQL, whatever order the other aliased joins of `User` come in
+- Queries that use `leftJoin()` or `rightJoin()` are strict about both: a repeated join variable, or the same label joined under two aliases, throws, because each `OPTIONAL MATCH` needs one unambiguous variable
+- `count(*)` on a `rightJoin` compiles to Cypher `count(*)`, so unmatched `from()` rows are counted
+- An unmatched `rightJoin` does not expand `from().*` into null columns. Select scalar columns such as `Role.name` to project those nulls
+- A whole-node column (`Role.*`, `RoleUser.*` or `Role.* as r`) that comes back null on an unmatched row is left out of that row instead of being returned as null, so rows from one query can have different keys. Scalar columns, raw expressions and anything aliased to a property keep their null, even when the alias is `n` or a join alias
+- A joined column selected without an alias is keyed by its qualified name (`RoleUser.user_id`), not `user_id`. Alias it (`RoleUser.user_id as user_id`) to get a plain key
+
+Neo4j version: the join Cypher (`OPTIONAL MATCH ... WHERE`, `WITH`, `EXISTS { }`) only uses syntax available since Neo4j 5.0. CI runs the test suite on Neo4j 5.22. The outer-join tests were also run and pass on Neo4j 5.1, which is not part of CI.
+
+Performance: `join()` and the optional side of `leftJoin()` / `rightJoin()` match each label separately and then filter on the `ON` condition, which is a filtered cartesian product. On large labels, run `EXPLAIN` on the generated Cypher (`->toSql()`) and index the property used in the `ON` condition so Neo4j can plan a hash join or an index lookup.
 
 ### Relationship patterns
 

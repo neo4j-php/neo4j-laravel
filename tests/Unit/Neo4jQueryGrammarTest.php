@@ -804,14 +804,909 @@ final class Neo4jQueryGrammarTest extends TestCase
         );
     }
 
-    public function testRejectsUnsupportedJoinTypes(): void
+    public function testCompilesLeftJoinAsOptionalMatch(): void
+    {
+        $builder = $this->builder()
+            ->from('Role')
+            ->leftJoin('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->select([
+                'Role.*',
+                'RoleUser.user_id as pivot_user_id',
+                'RoleUser.role_id as pivot_role_id',
+            ]);
+
+        self::assertSame(
+            'MATCH (n:Role) OPTIONAL MATCH (RoleUser:RoleUser) WHERE n.id = RoleUser.role_id '
+                .'RETURN n, RoleUser.user_id AS pivot_user_id, RoleUser.role_id AS pivot_role_id',
+            $builder->toSql()
+        );
+    }
+
+    public function testCompilesLeftJoinWithQueryWhereViaWith(): void
+    {
+        $builder = $this->builder()
+            ->from('Role')
+            ->leftJoin('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->where('RoleUser.user_id', 'user-1')
+            ->select([
+                'Role.*',
+                'RoleUser.user_id as pivot_user_id',
+            ]);
+
+        self::assertSame(
+            'MATCH (n:Role) OPTIONAL MATCH (RoleUser:RoleUser) WHERE n.id = RoleUser.role_id '
+                .'WITH n, RoleUser WHERE (RoleUser.user_id = $p0) '
+                .'RETURN n, RoleUser.user_id AS pivot_user_id',
+            $builder->toSql()
+        );
+        self::assertSame(['user-1'], $builder->getBindings());
+    }
+
+    public function testCompilesRightJoinAsOptionalMatchOnFromNode(): void
+    {
+        $builder = $this->builder()
+            ->from('Role')
+            ->rightJoin('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->select([
+                'Role.*',
+                'RoleUser.user_id as pivot_user_id',
+            ]);
+
+        self::assertSame(
+            'MATCH (RoleUser:RoleUser) OPTIONAL MATCH (n:Role) WHERE n.id = RoleUser.role_id '
+                .'RETURN n, RoleUser.user_id AS pivot_user_id',
+            $builder->toSql()
+        );
+    }
+
+    public function testCompilesRightJoinWithQueryWhereViaWith(): void
+    {
+        $builder = $this->builder()
+            ->from('Role')
+            ->rightJoin('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->where('Role.name', 'Admin')
+            ->select(['Role.*', 'RoleUser.user_id as pivot_user_id']);
+
+        self::assertSame(
+            'MATCH (RoleUser:RoleUser) OPTIONAL MATCH (n:Role) WHERE n.id = RoleUser.role_id '
+                .'WITH n, RoleUser WHERE (n.name = $p0) '
+                .'RETURN n, RoleUser.user_id AS pivot_user_id',
+            $builder->toSql()
+        );
+        self::assertSame(['Admin'], $builder->getBindings());
+    }
+
+    public function testCompilesLeftJoinExists(): void
+    {
+        $exists = $this->builder()
+            ->from('Role')
+            ->leftJoin('RoleUser', 'Role.id', '=', 'RoleUser.role_id');
+
+        self::assertSame(
+            'MATCH (n:Role) OPTIONAL MATCH (RoleUser:RoleUser) WHERE n.id = RoleUser.role_id '
+                .'RETURN true AS exists LIMIT 1',
+            (new Neo4jQueryGrammar())->compileExists($exists)
+        );
+    }
+
+    public function testCompilesMultipleLeftJoins(): void
+    {
+        $builder = $this->builder()
+            ->from('Role')
+            ->leftJoin('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->leftJoin('User', 'RoleUser.user_id', '=', 'User.id')
+            ->select(['Role.*', 'User.name as user_name']);
+
+        self::assertSame(
+            'MATCH (n:Role) OPTIONAL MATCH (RoleUser:RoleUser) WHERE n.id = RoleUser.role_id '
+                .'OPTIONAL MATCH (User:User) WHERE RoleUser.user_id = User.id '
+                .'RETURN n, User.name AS user_name',
+            $builder->toSql()
+        );
+    }
+
+    public function testCompilesLeftJoinMixedWithInnerJoin(): void
+    {
+        $builder = $this->builder()
+            ->from('Role')
+            ->join('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->leftJoin('User', 'RoleUser.user_id', '=', 'User.id')
+            ->select(['Role.*', 'User.name as user_name']);
+
+        self::assertSame(
+            'MATCH (n:Role) MATCH (RoleUser:RoleUser) WHERE n.id = RoleUser.role_id '
+                .'OPTIONAL MATCH (User:User) WHERE RoleUser.user_id = User.id '
+                .'RETURN n, User.name AS user_name',
+            $builder->toSql()
+        );
+    }
+
+    public function testCompilesMultipleInnerJoins(): void
+    {
+        $builder = $this->builder()
+            ->from('Role')
+            ->join('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->join('User', 'RoleUser.user_id', '=', 'User.id')
+            ->where('User.active', true)
+            ->select(['Role.*', 'User.name as user_name']);
+
+        self::assertSame(
+            'MATCH (n:Role), (RoleUser:RoleUser), (User:User) '
+                .'WHERE ((n.id = RoleUser.role_id AND RoleUser.user_id = User.id) AND (User.active = $p0)) '
+                .'RETURN n, User.name AS user_name',
+            $builder->toSql()
+        );
+        self::assertSame([true], $builder->getBindings());
+    }
+
+    public function testCompilesMultipleLeftJoinsWithPostJoinWhere(): void
+    {
+        $builder = $this->builder()
+            ->from('Role')
+            ->leftJoin('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->leftJoin('User', 'RoleUser.user_id', '=', 'User.id')
+            ->where('User.active', true)
+            ->select(['Role.*', 'User.name as user_name']);
+
+        self::assertSame(
+            'MATCH (n:Role) OPTIONAL MATCH (RoleUser:RoleUser) WHERE n.id = RoleUser.role_id '
+                .'OPTIONAL MATCH (User:User) WHERE RoleUser.user_id = User.id '
+                .'WITH n, RoleUser, User WHERE (User.active = $p0) '
+                .'RETURN n, User.name AS user_name',
+            $builder->toSql()
+        );
+        self::assertSame([true], $builder->getBindings());
+    }
+
+    public function testCompilesLeftJoinFollowedByInnerJoinUsingWith(): void
+    {
+        $builder = $this->builder()
+            ->from('Role')
+            ->leftJoin('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->join('User', 'RoleUser.user_id', '=', 'User.id')
+            ->select(['Role.*', 'User.name as user_name']);
+
+        self::assertSame(
+            'MATCH (n:Role) OPTIONAL MATCH (RoleUser:RoleUser) WHERE n.id = RoleUser.role_id '
+                .'WITH n, RoleUser MATCH (User:User) WHERE RoleUser.user_id = User.id '
+                .'RETURN n, User.name AS user_name',
+            $builder->toSql()
+        );
+    }
+
+    public function testCompilesLeftJoinFollowedByInnerAndLeftJoinWithPostJoinWhere(): void
+    {
+        $builder = $this->builder()
+            ->from('Role')
+            ->leftJoin('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->join('User', 'RoleUser.user_id', '=', 'User.id')
+            ->leftJoin('Profile', 'User.id', '=', 'Profile.user_id')
+            ->where('User.active', true)
+            ->select(['Role.*', 'User.name as user_name', 'Profile.bio']);
+
+        self::assertSame(
+            'MATCH (n:Role) OPTIONAL MATCH (RoleUser:RoleUser) WHERE n.id = RoleUser.role_id '
+                .'WITH n, RoleUser MATCH (User:User) WHERE RoleUser.user_id = User.id '
+                .'OPTIONAL MATCH (Profile:Profile) WHERE User.id = Profile.user_id '
+                .'WITH n, RoleUser, User, Profile WHERE (User.active = $p0) '
+                .'RETURN n, User.name AS user_name, Profile.bio',
+            $builder->toSql()
+        );
+        self::assertSame([true], $builder->getBindings());
+    }
+
+    public function testCompilesLeftJoinWithAggregateOrderAndLimit(): void
+    {
+        $builder = $this->builder()
+            ->from('Role')
+            ->leftJoin('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->orderBy('Role.name')
+            ->limit(10);
+        $builder->aggregate = ['function' => 'count', 'columns' => ['*']];
+
+        self::assertSame(
+            'MATCH (n:Role) OPTIONAL MATCH (RoleUser:RoleUser) WHERE n.id = RoleUser.role_id '
+                .'RETURN count(n) AS aggregate',
+            $builder->toSql()
+        );
+
+        $ordered = $this->builder()
+            ->from('Role')
+            ->leftJoin('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->orderBy('Role.name')
+            ->offset(5)
+            ->limit(10)
+            ->select(['Role.*']);
+
+        self::assertSame(
+            'MATCH (n:Role) OPTIONAL MATCH (RoleUser:RoleUser) WHERE n.id = RoleUser.role_id '
+                .'RETURN n ORDER BY n.name ASC SKIP 5 LIMIT 10',
+            $ordered->toSql()
+        );
+    }
+
+    public function testRejectsMixingLeftAndRightJoins(): void
     {
         $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('rightJoin cannot be combined with other joins');
 
         $this->builder()
             ->from('Role')
             ->leftJoin('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->rightJoin('User', 'RoleUser.user_id', '=', 'User.id')
             ->toSql();
+    }
+
+    public function testRejectsRightJoinMixedWithInnerJoin(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('rightJoin cannot be combined with other joins');
+
+        $this->builder()
+            ->from('Role')
+            ->join('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->rightJoin('User', 'RoleUser.user_id', '=', 'User.id')
+            ->toSql();
+    }
+
+    public function testRejectsMultipleRightJoins(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('Multiple right joins are not supported');
+
+        $this->builder()
+            ->from('Role')
+            ->rightJoin('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->rightJoin('User', 'RoleUser.user_id', '=', 'User.id')
+            ->toSql();
+    }
+
+    public function testRejectsFullOuterJoinType(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('use leftJoin/rightJoin');
+
+        $this->builder()
+            ->from('Role')
+            ->join('RoleUser', 'Role.id', '=', 'RoleUser.role_id', 'full outer')
+            ->toSql();
+    }
+
+    public function testRejectsUnknownJoinType(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('Unsupported join type for Neo4j Query Builder: sideways');
+
+        $this->builder()
+            ->from('Role')
+            ->join('RoleUser', 'Role.id', '=', 'RoleUser.role_id', 'sideways')
+            ->toSql();
+    }
+
+    public function testRejectsSubqueryJoinTable(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('Subquery and expression joins are not supported');
+
+        $this->builder()
+            ->from('Role')
+            ->join(new \Illuminate\Database\Query\Expression('(select 1) as ru'), 'Role.id', '=', 'ru.role_id')
+            ->toSql();
+    }
+
+    public function testCompilesLeftJoinClosureWhereOnOptionalMatch(): void
+    {
+        $builder = $this->builder()
+            ->from('Role')
+            ->leftJoin('RoleUser', function ($join): void {
+                $join->on('Role.id', '=', 'RoleUser.role_id')
+                    ->where('RoleUser.active', '=', true);
+            })
+            ->select(['Role.*']);
+
+        self::assertSame(
+            'MATCH (n:Role) OPTIONAL MATCH (RoleUser:RoleUser) WHERE (n.id = RoleUser.role_id AND (RoleUser.active = $p0)) '
+                .'RETURN n',
+            $builder->toSql()
+        );
+        self::assertSame([true], $builder->getBindings());
+    }
+
+    public function testCompilesLeftJoinPreservedSideWhereViaWith(): void
+    {
+        $builder = $this->builder()
+            ->from('Role')
+            ->leftJoin('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->where('Role.name', 'Admin')
+            ->select(['Role.*']);
+
+        self::assertSame(
+            'MATCH (n:Role) OPTIONAL MATCH (RoleUser:RoleUser) WHERE n.id = RoleUser.role_id '
+                .'WITH n, RoleUser WHERE (n.name = $p0) RETURN n',
+            $builder->toSql()
+        );
+        self::assertSame(['Admin'], $builder->getBindings());
+    }
+
+    public function testCompilesAliasedSelfLeftJoin(): void
+    {
+        $builder = $this->builder()
+            ->from('User as u')
+            ->leftJoin('User as manager', 'u.id', '=', 'manager.manager_id')
+            ->where('User.active', true)
+            ->select(['User.name', 'u.name', 'manager.name as manager_name']);
+
+        self::assertSame(
+            'MATCH (n:User) OPTIONAL MATCH (manager:User) WHERE n.id = manager.manager_id '
+                .'WITH n, manager WHERE (n.active = $p0) '
+                .'RETURN n.name, n.name, manager.name AS manager_name',
+            $builder->toSql()
+        );
+        self::assertSame([true], $builder->getBindings());
+    }
+
+    public function testCompilesSelfLeftJoinWhenFromAliasEqualsLabel(): void
+    {
+        $builder = $this->builder()
+            ->from('User as User')
+            ->leftJoin('User as manager', 'User.id', '=', 'manager.manager_id')
+            ->where('User.active', true)
+            ->select(['User.name', 'manager.name as manager_name']);
+
+        self::assertSame(
+            'MATCH (n:User) OPTIONAL MATCH (manager:User) WHERE n.id = manager.manager_id '
+                .'WITH n, manager WHERE (n.active = $p0) '
+                .'RETURN n.name, manager.name AS manager_name',
+            $builder->toSql()
+        );
+        self::assertSame([true], $builder->getBindings());
+    }
+
+    public function testCompilesRightJoinCountStar(): void
+    {
+        $builder = $this->builder()
+            ->from('Role')
+            ->rightJoin('RoleUser', 'Role.id', '=', 'RoleUser.role_id');
+        $builder->aggregate = ['function' => 'count', 'columns' => ['*']];
+
+        self::assertSame(
+            'MATCH (RoleUser:RoleUser) OPTIONAL MATCH (n:Role) WHERE n.id = RoleUser.role_id '
+                .'RETURN count(*) AS aggregate',
+            $builder->toSql()
+        );
+    }
+
+    public function testNumbersJoinOnBindingsBeforeQueryWhereBindings(): void
+    {
+        $builder = $this->builder()
+            ->from('Role')
+            ->leftJoin('RoleUser', function ($join): void {
+                $join->on('Role.id', '=', 'RoleUser.role_id')
+                    ->where('RoleUser.active', '=', true);
+            })
+            ->where('Role.name', 'Admin')
+            ->select(['Role.*']);
+
+        self::assertSame(
+            'MATCH (n:Role) OPTIONAL MATCH (RoleUser:RoleUser) WHERE (n.id = RoleUser.role_id AND (RoleUser.active = $p0)) '
+                .'WITH n, RoleUser WHERE (n.name = $p1) RETURN n',
+            $builder->toSql()
+        );
+        self::assertSame([true, 'Admin'], $builder->getBindings());
+    }
+
+    public function testCompilesLeftJoinAntiJoinWithWhereNull(): void
+    {
+        $builder = $this->builder()
+            ->from('Role')
+            ->leftJoin('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->whereNull('RoleUser.role_id')
+            ->select(['Role.*']);
+
+        self::assertSame(
+            'MATCH (n:Role) OPTIONAL MATCH (RoleUser:RoleUser) WHERE n.id = RoleUser.role_id '
+                .'WITH n, RoleUser WHERE (RoleUser.role_id IS NULL) RETURN n',
+            $builder->toSql()
+        );
+        self::assertSame([], $builder->getBindings());
+    }
+
+    public function testCompilesOrWhereAndNestedWhereAfterLeftJoin(): void
+    {
+        $builder = $this->builder()
+            ->from('Role')
+            ->leftJoin('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->where('Role.name', 'Admin')
+            ->orWhere('RoleUser.user_id', 'user-1')
+            ->where(function ($query): void {
+                $query->where('Role.active', true)
+                    ->orWhereNull('RoleUser.role_id');
+            })
+            ->select(['Role.*']);
+
+        self::assertSame(
+            'MATCH (n:Role) OPTIONAL MATCH (RoleUser:RoleUser) WHERE n.id = RoleUser.role_id '
+                .'WITH n, RoleUser WHERE (((n.name = $p0) OR (RoleUser.user_id = $p1)) '
+                .'AND ((n.active = $p2) OR (RoleUser.role_id IS NULL))) RETURN n',
+            $builder->toSql()
+        );
+        self::assertSame(['Admin', 'user-1', true], $builder->getBindings());
+    }
+
+    public function testCompilesWhereExistsAfterLeftJoin(): void
+    {
+        $builder = $this->neo4jBuilder()
+            ->from('Role')
+            ->leftJoin('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->whereExists(function (Builder $query): void {
+                $query->from('Permission')
+                    ->whereColumn('Permission.role_id', 'Role.id');
+            })
+            ->select(['Role.*']);
+
+        self::assertSame(
+            'MATCH (n:Role) OPTIONAL MATCH (RoleUser:RoleUser) WHERE n.id = RoleUser.role_id '
+                .'WITH n, RoleUser WHERE EXISTS { MATCH (Permission:Permission) WHERE Permission.role_id = n.id } '
+                .'RETURN n',
+            $builder->toSql()
+        );
+    }
+
+    public function testSelfRelationExistsReferencesTheOuterTableByItsBareLabel(): void
+    {
+        $builder = $this->builder()
+            ->from('SelfRefPerson')
+            ->whereExists(function (Builder $query): void {
+                $query->from('SelfRefPerson as laravel_reserved_0')
+                    ->whereColumn('laravel_reserved_0.id', 'SelfRefPerson.manager_id');
+            })
+            ->select(['SelfRefPerson.name']);
+
+        self::assertSame(
+            'MATCH (n:SelfRefPerson) WHERE EXISTS { MATCH (laravel_reserved_0:SelfRefPerson) '
+                .'WHERE laravel_reserved_0.id = n.manager_id } RETURN n.name',
+            $builder->toSql()
+        );
+    }
+
+    public function testExistsSubqueryWithPivotJoinKeepsOuterLabelOnTheOuterNode(): void
+    {
+        $builder = $this->builder()
+            ->from('SelfRefPerson')
+            ->whereExists(function (Builder $query): void {
+                $query->from('SelfRefPerson as laravel_reserved_0')
+                    ->join('SelfRefFriendship', 'laravel_reserved_0.id', '=', 'SelfRefFriendship.friend_id')
+                    ->whereColumn('SelfRefPerson.id', 'SelfRefFriendship.person_id');
+            })
+            ->select(['SelfRefPerson.name']);
+
+        self::assertSame(
+            'MATCH (n:SelfRefPerson) WHERE EXISTS { MATCH (laravel_reserved_0:SelfRefPerson), '
+                .'(SelfRefFriendship:SelfRefFriendship) '
+                .'WHERE (laravel_reserved_0.id = SelfRefFriendship.friend_id AND n.id = SelfRefFriendship.person_id) } '
+                .'RETURN n.name',
+            $builder->toSql()
+        );
+    }
+
+    public function testRejectsOuterJoinInsideSubquery(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('inside subqueries');
+
+        $this->builder()
+            ->from('Role')
+            ->whereExists(function (Builder $query): void {
+                $query->from('User')
+                    ->leftJoin('RoleUser', 'User.id', '=', 'RoleUser.user_id')
+                    ->whereColumn('User.role_id', 'Role.id');
+            })
+            ->toSql();
+    }
+
+    public function testCompilesSelectSubqueryAsCountSubquery(): void
+    {
+        $builder = $this->neo4jBuilder()
+            ->from('SelfRefPerson')
+            ->select(['SelfRefPerson.*'])
+            ->selectSub(function (Builder $query): void {
+                $query->from('SelfRefPerson as laravel_reserved_0')
+                    ->selectRaw('count(*)')
+                    ->whereColumn('laravel_reserved_0.manager_id', 'SelfRefPerson.id');
+            }, 'reports_count');
+
+        self::assertSame(
+            'MATCH (n:SelfRefPerson) RETURN n, COUNT { MATCH (laravel_reserved_0:SelfRefPerson) '
+                .'WHERE laravel_reserved_0.manager_id = n.id } AS reports_count',
+            $builder->toSql()
+        );
+    }
+
+    public function testSelectSubqueryParametersAreNumberedBeforeTheOuterWhere(): void
+    {
+        $builder = $this->neo4jBuilder()
+            ->from('SelfRefPerson')
+            ->select(['SelfRefPerson.*'])
+            ->selectSub(function (Builder $query): void {
+                $query->from('SelfRefPerson as laravel_reserved_0')
+                    ->selectRaw('count(*)')
+                    ->whereColumn('laravel_reserved_0.manager_id', 'SelfRefPerson.id')
+                    ->where('laravel_reserved_0.active', true);
+            }, 'reports_count')
+            ->where('SelfRefPerson.name', 'Grace');
+
+        // Laravel flattens bindings select-first: [true, 'Grace'] => $p0, $p1.
+        self::assertSame([true, 'Grace'], $builder->getBindings());
+        self::assertSame(
+            'MATCH (n:SelfRefPerson) WHERE (n.name = $p1) RETURN n, COUNT { MATCH (laravel_reserved_0:SelfRefPerson) '
+                .'WHERE (laravel_reserved_0.manager_id = n.id AND (laravel_reserved_0.active = $p0)) } AS reports_count',
+            $builder->toSql()
+        );
+    }
+
+    public function testOrdersByWithCountAliasInsteadOfANodeProperty(): void
+    {
+        $builder = $this->neo4jBuilder()
+            ->from('SelfRefPerson')
+            ->select(['SelfRefPerson.name'])
+            ->selectSub(function (Builder $query): void {
+                $query->from('SelfRefPerson as laravel_reserved_0')
+                    ->selectRaw('count(*)')
+                    ->whereColumn('laravel_reserved_0.manager_id', 'SelfRefPerson.id');
+            }, 'reports_count')
+            ->orderByDesc('reports_count');
+
+        self::assertSame(
+            'MATCH (n:SelfRefPerson) RETURN n.name, COUNT { MATCH (laravel_reserved_0:SelfRefPerson) '
+                .'WHERE laravel_reserved_0.manager_id = n.id } AS reports_count ORDER BY reports_count DESC',
+            $builder->toSql()
+        );
+    }
+
+    public function testOrdersByPlainAsAliasInsteadOfANodeProperty(): void
+    {
+        $builder = $this->builder()
+            ->from('Role')
+            ->select(['Role.name as label'])
+            ->orderBy('label');
+
+        self::assertSame('MATCH (n:Role) RETURN n.name AS label ORDER BY label ASC', $builder->toSql());
+    }
+
+    public function testRejectsSelectSubqueryWithVectorSimilarity(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('cannot be combined with whereVectorSimilarTo');
+
+        $this->neo4jBuilder()
+            ->from('Post')
+            ->selectSub(function (Builder $query): void {
+                $query->from('Comment as c')->selectRaw('count(*)')->whereColumn('c.post_id', 'Post.id');
+            }, 'comments_count')
+            ->whereVectorSimilarTo('embedding', [0.1, 0.2, 0.3])
+            ->toSql();
+    }
+
+    public function testRejectsSelectSubqueryThatIsNotCount(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('Only count(*)');
+
+        $this->neo4jBuilder()
+            ->from('SelfRefPerson')
+            ->select(['SelfRefPerson.*'])
+            ->selectSub(function (Builder $query): void {
+                $query->from('Post as laravel_reserved_0')
+                    ->selectRaw('sum(laravel_reserved_0.score)')
+                    ->whereColumn('laravel_reserved_0.user_id', 'SelfRefPerson.id');
+            }, 'score_sum')
+            ->toSql();
+    }
+
+    public function testRejectsSelectSubqueryWithGroupBy(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('cannot be combined with aggregates, groupBy or having');
+
+        $this->neo4jBuilder()
+            ->from('SelfRefPerson')
+            ->selectSub(function (Builder $query): void {
+                $query->from('Post as laravel_reserved_0')->selectRaw('count(*)');
+            }, 'post_count')
+            ->groupBy('SelfRefPerson.team')
+            ->toSql();
+    }
+
+    public function testCompilesRightJoinExists(): void
+    {
+        $exists = $this->builder()
+            ->from('Role')
+            ->rightJoin('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->where('RoleUser.user_id', 'user-1');
+
+        self::assertSame(
+            'MATCH (RoleUser:RoleUser) OPTIONAL MATCH (n:Role) WHERE n.id = RoleUser.role_id '
+                .'WITH n, RoleUser WHERE (RoleUser.user_id = $p0) RETURN true AS exists LIMIT 1',
+            (new Neo4jQueryGrammar())->compileExists($exists)
+        );
+        self::assertSame(['user-1'], $exists->getBindings());
+    }
+
+    public function testCompilesDistinctAggregateOnLeftJoin(): void
+    {
+        $builder = $this->builder()
+            ->from('Role')
+            ->leftJoin('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->distinct();
+        $builder->aggregate = ['function' => 'count', 'columns' => ['RoleUser.user_id']];
+
+        self::assertSame(
+            'MATCH (n:Role) OPTIONAL MATCH (RoleUser:RoleUser) WHERE n.id = RoleUser.role_id '
+                .'RETURN count(DISTINCT RoleUser.user_id) AS aggregate',
+            $builder->toSql()
+        );
+    }
+
+    public function testRejectsDuplicateJoinVariable(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('already used');
+
+        $this->builder()
+            ->from('Role')
+            ->leftJoin('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->leftJoin('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->toSql();
+    }
+
+    public function testInnerJoinRepeatedIdenticallyIsEmittedOnceAsBefore(): void
+    {
+        $builder = $this->builder()
+            ->from('Role')
+            ->join('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->join('RoleUser', 'Role.owner_id', '=', 'RoleUser.user_id')
+            ->select(['Role.*']);
+
+        self::assertSame(
+            'MATCH (n:Role), (RoleUser:RoleUser) '
+                .'WHERE (n.id = RoleUser.role_id AND n.owner_id = RoleUser.user_id) RETURN n',
+            $builder->toSql()
+        );
+    }
+
+    public function testRejectsDuplicateJoinVariableWhenAnotherJoinIsOuter(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('already used');
+
+        $this->builder()
+            ->from('Role')
+            ->join('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->leftJoin('User', 'RoleUser.user_id', '=', 'User.id')
+            ->join('RoleUser', 'Role.id', '=', 'RoleUser.role_id')
+            ->toSql();
+    }
+
+    public function testRejectsInnerJoinReusingAliasForADifferentLabel(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('already used');
+
+        $this->builder()
+            ->from('Role')
+            ->join('User as member', 'Role.id', '=', 'member.role_id')
+            ->join('Audit as member', 'Role.id', '=', 'member.role_id')
+            ->toSql();
+    }
+
+    public function testCompilesInnerSelfJoinWithUnaliasedFrom(): void
+    {
+        $builder = $this->builder()
+            ->from('User')
+            ->join('User as manager', 'User.id', '=', 'manager.manager_id')
+            ->where('User.active', true)
+            ->select(['User.name', 'manager.name as manager_name']);
+
+        self::assertSame(
+            'MATCH (n:User), (manager:User) WHERE (n.id = manager.manager_id AND (n.active = $p0)) '
+                .'RETURN n.name, manager.name AS manager_name',
+            $builder->toSql()
+        );
+    }
+
+    public function testRejectsSelfJoinWithNeitherSideAliased(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('needs an alias on one side');
+
+        $this->builder()
+            ->from('User')
+            ->join('User', 'User.id', '=', 'User.manager_id')
+            ->toSql();
+    }
+
+    public function testRejectsInnerJoinAliasOfDrivingVariable(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('driving node');
+
+        $this->builder()
+            ->from('Role')
+            ->join('User as n', 'Role.id', '=', 'n.role_id')
+            ->toSql();
+    }
+
+    public function testRejectsReusedJoinAlias(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('already used');
+
+        $this->builder()
+            ->from('Role')
+            ->leftJoin('User as member', 'Role.id', '=', 'member.role_id')
+            ->leftJoin('Audit as member', 'Role.id', '=', 'member.role_id')
+            ->toSql();
+    }
+
+    public function testCompilesLeftSelfJoinWithUnaliasedFrom(): void
+    {
+        $builder = $this->builder()
+            ->from('User')
+            ->leftJoin('User as manager', 'User.manager_id', '=', 'manager.id')
+            ->where('User.active', true)
+            ->select(['User.name', 'manager.name as manager_name']);
+
+        self::assertSame(
+            'MATCH (n:User) OPTIONAL MATCH (manager:User) WHERE n.manager_id = manager.id '
+                .'WITH n, manager WHERE (n.active = $p0) '
+                .'RETURN n.name, manager.name AS manager_name',
+            $builder->toSql()
+        );
+    }
+
+    public function testRejectsJoinAliasOfDrivingVariable(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('driving node');
+
+        $this->builder()
+            ->from('Role')
+            ->leftJoin('User as n', 'Role.id', '=', 'n.role_id')
+            ->toSql();
+    }
+
+    public function testUnaliasedSelfJoinTakesTheBareLabel(): void
+    {
+        $builder = $this->builder()
+            ->from('User as u')
+            ->leftJoin('User', 'u.id', '=', 'User.manager_id')
+            ->where('User.active', true)
+            ->select(['u.name', 'User.name as report_name']);
+
+        self::assertSame(
+            'MATCH (n:User) OPTIONAL MATCH (User:User) WHERE n.id = User.manager_id '
+                .'WITH n, User WHERE (User.active = $p0) '
+                .'RETURN n.name, User.name AS report_name',
+            $builder->toSql()
+        );
+    }
+
+    public function testSelfJoinAliasedAsItsLabelTakesTheBareLabel(): void
+    {
+        $builder = $this->builder()
+            ->from('User as u')
+            ->leftJoin('User as User', 'u.id', '=', 'User.manager_id')
+            ->select(['u.name', 'User.name as report_name']);
+
+        self::assertSame(
+            'MATCH (n:User) OPTIONAL MATCH (User:User) WHERE n.id = User.manager_id '
+                .'RETURN n.name, User.name AS report_name',
+            $builder->toSql()
+        );
+    }
+
+    public function testRejectsUnaliasedSelfJoinWhenFromAliasIsTheLabel(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('already used');
+
+        $this->builder()
+            ->from('User as User')
+            ->leftJoin('User', 'User.id', '=', 'User.manager_id')
+            ->toSql();
+    }
+
+    public function testAliasedJoinDoesNotTakeTheBareLabelFromAnUnaliasedJoin(): void
+    {
+        $builder = $this->builder()
+            ->from('User as u')
+            ->join('User', 'u.id', '=', 'User.manager_id')
+            ->join('User as b', 'b.id', '=', 'u.mentor_id')
+            ->where('User.active', true);
+
+        self::assertSame(
+            'MATCH (n:User), (User:User), (b:User) '
+                .'WHERE ((n.id = User.manager_id AND b.id = n.mentor_id) AND (User.active = $p0)) RETURN n',
+            $builder->toSql()
+        );
+    }
+
+    public function testOuterJoinsOfOneLabelCompileInEitherOrderWhenOneIsUnaliased(): void
+    {
+        $unaliasedFirst = $this->builder()
+            ->from('Role')
+            ->leftJoin('User', 'Role.user_id', '=', 'User.id')
+            ->leftJoin('User as owner', 'Role.owner_id', '=', 'owner.id')
+            ->where('User.active', true);
+
+        $aliasedFirst = $this->builder()
+            ->from('Role')
+            ->leftJoin('User as owner', 'Role.owner_id', '=', 'owner.id')
+            ->leftJoin('User', 'Role.user_id', '=', 'User.id')
+            ->where('User.active', true);
+
+        self::assertSame(
+            'MATCH (n:Role) OPTIONAL MATCH (User:User) WHERE n.user_id = User.id '
+                .'OPTIONAL MATCH (owner:User) WHERE n.owner_id = owner.id '
+                .'WITH n, User, owner WHERE (User.active = $p0) RETURN n',
+            $unaliasedFirst->toSql()
+        );
+        self::assertSame(
+            'MATCH (n:Role) OPTIONAL MATCH (owner:User) WHERE n.owner_id = owner.id '
+                .'OPTIONAL MATCH (User:User) WHERE n.user_id = User.id '
+                .'WITH n, owner, User WHERE (User.active = $p0) RETURN n',
+            $aliasedFirst->toSql()
+        );
+    }
+
+    public function testRejectsSameLabelJoinedUnderTwoAliasesWithAnOuterJoin(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('already joined');
+
+        $this->builder()
+            ->from('Role')
+            ->join('User as member', 'Role.id', '=', 'member.role_id')
+            ->leftJoin('User as owner', 'Role.owner_id', '=', 'owner.id')
+            ->where('User.active', true)
+            ->toSql();
+    }
+
+    public function testInnerOnlyQueryStillAllowsSameLabelUnderTwoAliases(): void
+    {
+        $builder = $this->builder()
+            ->from('Role')
+            ->join('User as member', 'Role.id', '=', 'member.role_id')
+            ->join('User as owner', 'Role.owner_id', '=', 'owner.id')
+            ->where('User.active', true)
+            ->select(['Role.*']);
+
+        // The bare label maps to the last alias, exactly as before outer joins existed.
+        self::assertSame(
+            'MATCH (n:Role), (member:User), (owner:User) '
+                .'WHERE ((n.id = member.role_id AND n.owner_id = owner.id) AND (owner.active = $p0)) RETURN n',
+            $builder->toSql()
+        );
+        self::assertSame([true], $builder->getBindings());
+    }
+
+    public function testCompilesTwoSelfJoinsWithDistinctAliases(): void
+    {
+        $builder = $this->builder()
+            ->from('User as u')
+            ->leftJoin('User as manager', 'u.id', '=', 'manager.manager_id')
+            ->leftJoin('User as mentor', 'u.id', '=', 'mentor.mentor_id')
+            ->where('User.active', true)
+            ->select(['User.name', 'manager.name as manager_name', 'mentor.name as mentor_name']);
+
+        self::assertSame(
+            'MATCH (n:User) OPTIONAL MATCH (manager:User) WHERE n.id = manager.manager_id '
+                .'OPTIONAL MATCH (mentor:User) WHERE n.id = mentor.mentor_id '
+                .'WITH n, manager, mentor WHERE (n.active = $p0) '
+                .'RETURN n.name, manager.name AS manager_name, mentor.name AS mentor_name',
+            $builder->toSql()
+        );
+        self::assertSame([true], $builder->getBindings());
     }
 
     public function testCompilesHasManyThroughStyleJoinAndThroughKeyAlias(): void
