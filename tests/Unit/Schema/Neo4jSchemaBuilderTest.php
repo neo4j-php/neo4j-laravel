@@ -136,6 +136,76 @@ final class Neo4jSchemaBuilderTest extends TestCase
         self::assertSame([], $this->statements);
     }
 
+    public function testDropColumnDropsIntersectingConstraintsAndIndexesFirst(): void
+    {
+        $builder = $this->connection(
+            readHandler: function (string $cypher): SummarizedResult {
+                if (str_contains($cypher, 'SHOW CONSTRAINTS') && str_contains($cypher, 'any(p IN properties')) {
+                    return $this->summarizedResult([
+                        new CypherMap(['name' => 'article_slug_unique']),
+                    ]);
+                }
+
+                if (str_contains($cypher, 'SHOW INDEXES') && str_contains($cypher, 'any(p IN properties')) {
+                    return $this->summarizedResult([
+                        new CypherMap(['name' => 'article_title_index']),
+                    ]);
+                }
+
+                return $this->summarizedResult([]);
+            }
+        )->getSchemaBuilder();
+
+        $builder->table('Article', function (Blueprint $table): void {
+            $table->dropColumn(['slug', 'title']);
+        });
+
+        self::assertContains(
+            'DROP CONSTRAINT article_slug_unique IF EXISTS',
+            $this->statements
+        );
+        self::assertContains(
+            'DROP INDEX article_title_index IF EXISTS',
+            $this->statements
+        );
+        self::assertTrue(
+            (bool) array_filter(
+                $this->statements,
+                static fn (string $cypher): bool => str_contains($cypher, 'REMOVE n.slug')
+                    || str_contains($cypher, 'REMOVE n.title')
+            )
+        );
+    }
+
+    public function testBlueprintDropRoutesThroughFullLabelCleanup(): void
+    {
+        $builder = $this->connection(
+            readHandler: function (string $cypher): SummarizedResult {
+                if (str_contains($cypher, 'SHOW CONSTRAINTS') && str_contains($cypher, "'User' IN labelsOrTypes")) {
+                    return $this->summarizedResult([
+                        new CypherMap(['name' => 'user_id_primary']),
+                    ]);
+                }
+
+                if (str_contains($cypher, 'SHOW INDEXES') && str_contains($cypher, "'User' IN labelsOrTypes")) {
+                    return $this->summarizedResult([
+                        new CypherMap(['name' => 'user_name_index']),
+                    ]);
+                }
+
+                return $this->summarizedResult([]);
+            }
+        )->getSchemaBuilder();
+
+        $builder->table('User', function (Blueprint $table): void {
+            $table->drop();
+        });
+
+        self::assertContains('DROP CONSTRAINT user_id_primary IF EXISTS', $this->statements);
+        self::assertContains('DROP INDEX user_name_index IF EXISTS', $this->statements);
+        self::assertContains('MATCH (n:User) DETACH DELETE n', $this->statements);
+    }
+
     /**
      * @param  (callable(string): SummarizedResult)|null  $readHandler
      */
