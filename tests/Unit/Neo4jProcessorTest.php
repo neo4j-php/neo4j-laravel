@@ -114,6 +114,33 @@ final class Neo4jProcessorTest extends TestCase
         ], $results);
     }
 
+    public function testProcessTablesNormalizesLaravelShape(): void
+    {
+        $tables = (new Neo4jProcessor())->processTables([
+            ['name' => 'User'],
+            (object) ['name' => 'Movie'],
+        ]);
+
+        self::assertSame([
+            [
+                'name' => 'User',
+                'schema' => null,
+                'size' => null,
+                'comment' => null,
+                'collation' => null,
+                'engine' => null,
+            ],
+            [
+                'name' => 'Movie',
+                'schema' => null,
+                'size' => null,
+                'comment' => null,
+                'collation' => null,
+                'engine' => null,
+            ],
+        ], $tables);
+    }
+
     public function testProcessIndexesMarksOnlyPrimaryNamedUniquesAsPrimary(): void
     {
         $indexes = (new Neo4jProcessor())->processIndexes([

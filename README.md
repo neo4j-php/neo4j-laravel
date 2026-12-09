@@ -81,7 +81,7 @@ You can always talk to Neo4j with [`laudis/neo4j-php-client`](https://github.com
 | Graph relations on models | Eloquent `matchRelationship()` with `attach` / `sync` / `detach` / `create` / eager load |
 | Migrations | Laravel's `Migrator` + Artisan commands; graph schema via `Schema::node()` / `relationship()` |
 | Transactions | `DB::transaction()` and `beginTransaction()` / `commit()` / `rollBack()` cover raw Cypher, the query builder, and Eloquent; retries on transient errors |
-| Schema / migrations | Dual API: graph-native `node()` / `relationship()` plus SQL-style `create()` / `hasTable()` / `drop()` (tables → labels); introspection via `getColumns` / `getIndexes` / `getConstraints` / `getRelationshipTypes`; schema-only `dropSchema()` |
+| Schema / migrations | Dual API: graph-native `node()` / `relationship()` plus SQL-style `create()` / `hasTable()` / `drop()` (tables → labels); Phase 4 introspection via `getColumns` / `getIndexes` / `getConstraints` / `getRelationshipTypes` / `getSchemaStatus` + Artisan `neo4j:schema`; schema-only `dropSchema()` |
 
 ### Developer experience
 
@@ -661,18 +661,41 @@ Schema::connection('neo4j')->create('Post', function (Blueprint $table) {
 });
 ```
 
-### Introspection
+### Which Schema API to use
+
+| Goal | Prefer |
+| --- | --- |
+| Graph indexes/constraints in app migrations | `Schema::connection('neo4j')->node()` / `relationship()` |
+| Laravel migrate-compatible blueprints (`migrate:install`, SQL muscle memory) | `Schema::create()` / `hasTable()` / `drop()` (Phase 1 — tables map to labels) |
+| Inspect what exists (labels, props, indexes, constraints, rel types) | Phase 4 introspection + `php artisan neo4j:schema` |
+| Remove indexes/constraints but keep nodes | `dropSchema()` / `dropSchemaIfExists()` (not `drop()`) |
+
+If the Neo4j connection config sets a `prefix`, it is applied to **both** SQL-style table names and graph-native `node()` / `relationship()` owners (e.g. prefix `app_` → label `app_User`, type `app_ACTED_IN`) so `hasTable()` and introspection stay aligned with what DDL created.
+
+### Introspection (Phase 4)
+
+Phase 4 exists so developers can **see and reason about graph schema the same way they do relational schema** — without dropping to raw `SHOW INDEXES` / `CALL db.labels()` Cypher. Laravel tooling and tinker workflows get label/property/index/constraint/relationship-type visibility, clearer Enterprise multi-database errors, and schema-only drops.
 
 ```php
 $schema = Schema::connection('neo4j');
 
-$schema->getTables();              // labels (nodes + index/constraint targets)
-$schema->getColumns('User');       // properties seen on :User nodes
+$schema->getTables();              // labels (nodes + index/constraint targets); case-sensitive
+$schema->getColumns('User');       // properties observed on :User nodes (empty until nodes exist)
 $schema->getIndexes('User');       // indexes / uniqueness for that label
 $schema->getConstraints('User');   // Neo4j constraints (optional label/type filter)
 $schema->getRelationshipTypes();  // relationship types (data + relationship indexes)
 $schema->getForeignKeys('User');   // always [] — Neo4j has no FKs
+$schema->getSchemaStatus();        // labels + rel types + constraints overview
+$schema->getSchemaStatus('User');  // same, plus columns + indexes for that label
 ```
+
+```bash
+php artisan neo4j:schema
+php artisan neo4j:schema User --database=neo4j
+```
+
+> [!NOTE]
+> `getColumns('User')` lists properties **seen on existing `:User` nodes** (`db.schema.nodeTypeProperties`). After `Schema::create()` with only indexes/constraints and no data, columns are empty — use `getIndexes()` / `getConstraints()` / `neo4j:schema User` for DDL visibility before inserts.
 
 ### Drop semantics
 
@@ -716,6 +739,9 @@ php artisan migrate:reset --database=neo4j
 | Topic | Detail |
 | --- | --- |
 | Typed blueprint columns | Not materialized as node properties — only constraints/indexes are created |
+| `getColumns()` | Reflects properties on existing nodes only — empty right after DDL with no data |
+| `hasTable()` | Case-sensitive (Neo4j labels are); `User` ≠ `user` |
+| Connection `prefix` | Applied to SQL-style tables **and** `node()` / `relationship()` owners |
 | Schema transactions | Neo4j DDL is not wrapped in Bolt transactions by the Migrator (`supportsSchemaTransactions` is false) |
 | Graph-native / schema-only rollback | `dropIndex()` / `dropConstraint()` / `dropSchema()` remove DDL only — **do not** delete nodes or relationships |
 | SQL-style `drop()` | **Does** `DETACH DELETE` nodes for that label (unlike `dropSchema()`) |

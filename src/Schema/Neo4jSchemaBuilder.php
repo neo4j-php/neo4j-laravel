@@ -36,6 +36,13 @@ use Throwable;
  * Prefer {@see dropSchema()} / {@see dropSchemaIfExists()} to remove indexes and
  * constraints for a label without deleting nodes.
  *
+ * Phase 4 DX: {@see getTables()} / {@see getColumns()} / {@see getIndexes()} /
+ * {@see getConstraints()} / {@see getRelationshipTypes()} and
+ * {@see getSchemaStatus()} make graph schema inspectable like SQL Schema APIs
+ * (plus Artisan `neo4j:schema`). Connection {@see Neo4jConnection::getTablePrefix()}
+ * is applied to SQL-style table names and to graph-native {@see node()} /
+ * {@see relationship()} owners so tooling stays consistent.
+ *
  * @property Neo4jConnection $connection
  * @property Neo4jSchemaGrammar $grammar
  *
@@ -109,6 +116,9 @@ class Neo4jSchemaBuilder extends Builder
     /**
      * Determine if the given label exists (nodes or schema objects).
      *
+     * Comparison is case-sensitive: Neo4j labels are case-sensitive, so
+     * {@see hasTable('user')} is false when only `:User` exists.
+     *
      * @param  string  $table
      */
     #[\Override]
@@ -117,7 +127,7 @@ class Neo4jSchemaBuilder extends Builder
         $label = $this->connection->getTablePrefix().$table;
 
         foreach ($this->getTables() as $value) {
-            if (strcasecmp($label, (string) $value['name']) === 0) {
+            if ($label === (string) $value['name']) {
                 return true;
             }
         }
@@ -160,20 +170,22 @@ class Neo4jSchemaBuilder extends Builder
 
         ksort($names);
 
-        return array_map(
-            static fn (string $name): array => [
-                'name' => $name,
-                'schema' => null,
-                'size' => null,
-                'comment' => null,
-                'collation' => null,
-                'engine' => null,
-            ],
+        $rows = array_map(
+            static fn (string $name): array => ['name' => $name],
             array_keys($names)
         );
+
+        return $this->connection->getPostProcessor()->processTables($rows);
     }
 
     /**
+     * Properties observed on nodes for the label (not blueprint/typed columns).
+     *
+     * Empty until at least one node with that label exists — Neo4j has no
+     * materialized column catalog; this uses `db.schema.nodeTypeProperties()`.
+     * Use {@see getIndexes()} / {@see getConstraints()} to inspect schema
+     * objects created by migrations before any data is written.
+     *
      * @param  string  $table
      * @return list<array<string, mixed>>
      */
@@ -240,7 +252,7 @@ class Neo4jSchemaBuilder extends Builder
     /**
      * List Neo4j constraints, optionally scoped to a label or relationship type.
      *
-     * @param  string|null  $owner  Node label or relationship type (prefix applied for labels)
+     * @param  string|null  $owner  Node label or relationship type (connection table prefix applied)
      * @return list<array{name: string, type: string, entity_type: string, columns: list<string>, labels_or_types: list<string>}>
      */
     public function getConstraints(?string $owner = null): array
@@ -271,6 +283,49 @@ class Neo4jSchemaBuilder extends Builder
     public function getForeignKeys($table)
     {
         return [];
+    }
+
+    /**
+     * Structured schema snapshot for tinker, Artisan `neo4j:schema`, and IDE-friendly tooling.
+     *
+     * Gives the same “what exists in this database?” overview developers expect from
+     * SQL Schema introspection, mapped to Neo4j: labels, relationship types,
+     * constraints, and (when a label is given) observed properties + indexes.
+     *
+     * @param  string|null  $table  Optional label (prefix applied); scopes constraints/columns/indexes
+     * @return array{
+     *     labels: list<string>,
+     *     relationship_types: list<string>,
+     *     constraints: list<array<string, mixed>>,
+     *     label: string|null,
+     *     columns: list<array<string, mixed>>,
+     *     indexes: list<array<string, mixed>>
+     * }
+     */
+    public function getSchemaStatus(?string $table = null): array
+    {
+        $labels = array_column($this->getTables(), 'name');
+        $relationshipTypes = array_column($this->getRelationshipTypes(), 'name');
+        $constraints = $this->getConstraints(
+            $table === null || $table === '' ? null : $table
+        );
+
+        $status = [
+            'labels' => $labels,
+            'relationship_types' => $relationshipTypes,
+            'constraints' => $constraints,
+            'label' => null,
+            'columns' => [],
+            'indexes' => [],
+        ];
+
+        if ($table !== null && $table !== '') {
+            $status['label'] = $this->connection->getTablePrefix().$table;
+            $status['columns'] = $this->getColumns($table);
+            $status['indexes'] = $this->getIndexes($table);
+        }
+
+        return $status;
     }
 
     /**

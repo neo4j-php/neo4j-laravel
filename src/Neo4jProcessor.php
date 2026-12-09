@@ -100,7 +100,10 @@ final class Neo4jProcessor extends Processor
                 'columns' => array_values(array_map('strval', $properties)),
                 'type' => $type,
                 'unique' => $unique,
-                // Neo4j has no primary-key type; our grammar names PK constraints *_primary.
+                // Neo4j has no distinct PRIMARY KEY index kind. Phase 1 maps Laravel
+                // ->primary() to a uniqueness constraint named *_primary; treat only
+                // that naming convention as primary (custom uniques ending in
+                // "_primary" would also match — prefer grammar default names).
                 'primary' => $unique && str_ends_with(strtolower($name), '_primary'),
             ];
         }, $results);

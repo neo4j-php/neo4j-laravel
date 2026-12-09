@@ -123,6 +123,8 @@ final class Neo4jSchemaBuilderTest extends TestCase
         )->getSchemaBuilder();
 
         self::assertTrue($builder->hasTable('User'));
+        // Neo4j labels are case-sensitive — do not treat User and user as the same.
+        self::assertFalse($builder->hasTable('user'));
         self::assertFalse($builder->hasTable('Movie'));
     }
 
@@ -302,6 +304,99 @@ final class Neo4jSchemaBuilderTest extends TestCase
     public function testGetForeignKeysReturnsEmptyList(): void
     {
         self::assertSame([], $this->connection()->getSchemaBuilder()->getForeignKeys('User'));
+    }
+
+    public function testGetSchemaStatusReturnsGraphOverview(): void
+    {
+        $builder = $this->connection(
+            readHandler: function (string $cypher): SummarizedResult {
+                if (str_contains($cypher, 'db.labels()')) {
+                    return $this->summarizedResult([
+                        new CypherMap(['name' => 'User']),
+                    ]);
+                }
+
+                if (str_contains($cypher, 'db.relationshipTypes')) {
+                    return $this->summarizedResult([
+                        new CypherMap(['name' => 'ACTED_IN']),
+                    ]);
+                }
+
+                if (str_contains($cypher, 'SHOW CONSTRAINTS') && str_contains($cypher, 'RETURN name, type')) {
+                    return $this->summarizedResult([
+                        new CypherMap([
+                            'name' => 'user_email_unique',
+                            'type' => 'UNIQUENESS',
+                            'entityType' => 'NODE',
+                            'labelsOrTypes' => new CypherList(['User']),
+                            'properties' => new CypherList(['email']),
+                        ]),
+                    ]);
+                }
+
+                return $this->summarizedResult([]);
+            }
+        )->getSchemaBuilder();
+
+        $status = $builder->getSchemaStatus();
+
+        self::assertSame(['User'], $status['labels']);
+        self::assertSame(['ACTED_IN'], $status['relationship_types']);
+        self::assertSame('user_email_unique', $status['constraints'][0]['name']);
+        self::assertNull($status['label']);
+        self::assertSame([], $status['columns']);
+        self::assertSame([], $status['indexes']);
+    }
+
+    public function testGetSchemaStatusScopesLabelDetail(): void
+    {
+        $builder = $this->connection(
+            readHandler: function (string $cypher): SummarizedResult {
+                if (str_contains($cypher, 'db.schema.nodeTypeProperties')) {
+                    return $this->summarizedResult([
+                        new CypherMap([
+                            'name' => 'email',
+                            'type' => new CypherList(['String']),
+                            'nullable' => true,
+                            'default' => null,
+                            'comment' => null,
+                        ]),
+                    ]);
+                }
+
+                if (str_contains($cypher, 'SHOW INDEXES') && str_contains($cypher, 'RETURN name, type, properties')) {
+                    return $this->summarizedResult([
+                        new CypherMap([
+                            'name' => 'user_email_unique',
+                            'type' => 'RANGE',
+                            'properties' => new CypherList(['email']),
+                            'unique' => true,
+                        ]),
+                    ]);
+                }
+
+                if (str_contains($cypher, 'SHOW CONSTRAINTS') && str_contains($cypher, "'User' IN labelsOrTypes")) {
+                    return $this->summarizedResult([
+                        new CypherMap([
+                            'name' => 'user_email_unique',
+                            'type' => 'UNIQUENESS',
+                            'entityType' => 'NODE',
+                            'labelsOrTypes' => new CypherList(['User']),
+                            'properties' => new CypherList(['email']),
+                        ]),
+                    ]);
+                }
+
+                return $this->summarizedResult([]);
+            }
+        )->getSchemaBuilder();
+
+        $status = $builder->getSchemaStatus('User');
+
+        self::assertSame('User', $status['label']);
+        self::assertSame('email', $status['columns'][0]['name']);
+        self::assertSame('user_email_unique', $status['indexes'][0]['name']);
+        self::assertTrue($status['indexes'][0]['unique']);
     }
 
     /**
