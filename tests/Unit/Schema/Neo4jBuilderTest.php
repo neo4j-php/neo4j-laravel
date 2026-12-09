@@ -137,6 +137,114 @@ final class Neo4jBuilderTest extends TestCase
         );
     }
 
+    public function testDropColumnDropsIntersectingConstraintsAndIndexesFirst(): void
+    {
+        $statements = [];
+
+        $client = $this->createMock(ClientInterface::class);
+        $client->method('readTransaction')->willReturnCallback(
+            function (callable $handler) {
+                $tx = $this->createMock(TransactionInterface::class);
+                $tx->method('run')->willReturnCallback(function (string $cypher): SummarizedResult {
+                    if (str_contains($cypher, 'SHOW CONSTRAINTS') && str_contains($cypher, 'any(p IN properties')) {
+                        return $this->summarizedResult([
+                            new CypherMap(['name' => 'article_slug_unique']),
+                        ]);
+                    }
+
+                    if (str_contains($cypher, 'SHOW INDEXES') && str_contains($cypher, 'any(p IN properties')) {
+                        return $this->summarizedResult([
+                            new CypherMap(['name' => 'article_title_index']),
+                        ]);
+                    }
+
+                    return $this->summarizedResult([]);
+                });
+
+                return $handler($tx);
+            }
+        );
+        $client->method('writeTransaction')->willReturnCallback(
+            function (callable $handler) use (&$statements): mixed {
+                $tx = $this->createMock(TransactionInterface::class);
+                $tx->method('run')->willReturnCallback(
+                    function (string $cypher) use (&$statements): SummarizedResult {
+                        $statements[] = $cypher;
+
+                        return $this->summarizedResult([]);
+                    }
+                );
+
+                return $handler($tx);
+            }
+        );
+
+        $this->builder($client)->table('Article', function (Blueprint $table): void {
+            $table->dropColumn(['slug', 'title']);
+        });
+
+        self::assertContains('DROP CONSTRAINT article_slug_unique IF EXISTS', $statements);
+        self::assertContains('DROP INDEX article_title_index IF EXISTS', $statements);
+        self::assertTrue(
+            (bool) array_filter(
+                $statements,
+                static fn (string $cypher): bool => str_contains($cypher, 'REMOVE n.slug')
+                    || str_contains($cypher, 'REMOVE n.title')
+            )
+        );
+    }
+
+    public function testBlueprintDropRoutesThroughFullLabelCleanup(): void
+    {
+        $statements = [];
+
+        $client = $this->createMock(ClientInterface::class);
+        $client->method('readTransaction')->willReturnCallback(
+            function (callable $handler) {
+                $tx = $this->createMock(TransactionInterface::class);
+                $tx->method('run')->willReturnCallback(function (string $cypher): SummarizedResult {
+                    if (str_contains($cypher, 'SHOW CONSTRAINTS') && str_contains($cypher, "'User' IN labelsOrTypes")) {
+                        return $this->summarizedResult([
+                            new CypherMap(['name' => 'user_id_primary']),
+                        ]);
+                    }
+
+                    if (str_contains($cypher, 'SHOW INDEXES') && str_contains($cypher, "'User' IN labelsOrTypes")) {
+                        return $this->summarizedResult([
+                            new CypherMap(['name' => 'user_name_index']),
+                        ]);
+                    }
+
+                    return $this->summarizedResult([]);
+                });
+
+                return $handler($tx);
+            }
+        );
+        $client->method('writeTransaction')->willReturnCallback(
+            function (callable $handler) use (&$statements): mixed {
+                $tx = $this->createMock(TransactionInterface::class);
+                $tx->method('run')->willReturnCallback(
+                    function (string $cypher) use (&$statements): SummarizedResult {
+                        $statements[] = $cypher;
+
+                        return $this->summarizedResult([]);
+                    }
+                );
+
+                return $handler($tx);
+            }
+        );
+
+        $this->builder($client)->table('User', function (Blueprint $table): void {
+            $table->drop();
+        });
+
+        self::assertContains('DROP CONSTRAINT user_id_primary IF EXISTS', $statements);
+        self::assertContains('DROP INDEX user_name_index IF EXISTS', $statements);
+        self::assertContains('MATCH (n:User) DETACH DELETE n', $statements);
+    }
+
     private function builder(ClientInterface $client): Neo4jBuilder
     {
         return (new Neo4jConnection($client))->getSchemaBuilder();

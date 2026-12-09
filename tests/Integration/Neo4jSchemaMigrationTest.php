@@ -148,6 +148,53 @@ final class Neo4jSchemaMigrationTest extends TestCase
         self::assertSame([], $connection->table('Movie')->get()->all());
     }
 
+    public function testDropColumnRemovesIndexesConstraintsAndProperty(): void
+    {
+        $connection = $this->app->make('db')->connection('neo4j');
+
+        Schema::connection('neo4j')->create('Article', function (Blueprint $table): void {
+            $table->uuid('id')->primary();
+            $table->string('slug')->unique();
+            $table->string('title')->index();
+        });
+
+        $connection->table('Article')->insert([
+            'id' => 'a1',
+            'slug' => 'neo4j',
+            'title' => 'Graphs',
+        ]);
+
+        Schema::connection('neo4j')->table('Article', function (Blueprint $table): void {
+            $table->dropColumn(['slug', 'title']);
+        });
+
+        $indexNames = array_column(Schema::connection('neo4j')->getIndexes('Article'), 'name');
+        self::assertContains('article_id_primary', $indexNames);
+        self::assertNotContains('article_slug_unique', $indexNames);
+        self::assertNotContains('article_title_index', $indexNames);
+
+        $row = (array) $connection->table('Article')->where('id', 'a1')->first();
+        self::assertSame('a1', $row['id'] ?? null);
+        self::assertArrayNotHasKey('slug', $row);
+        self::assertArrayNotHasKey('title', $row);
+    }
+
+    public function testHasColumnIsFalseUntilNodesExist(): void
+    {
+        Schema::connection('neo4j')->create('ColumnProbe', function (Blueprint $table): void {
+            $table->string('email')->unique();
+        });
+
+        self::assertTrue(Schema::connection('neo4j')->hasTable('ColumnProbe'));
+        self::assertFalse(Schema::connection('neo4j')->hasColumn('ColumnProbe', 'email'));
+
+        $this->app->make('db')->connection('neo4j')->table('ColumnProbe')->insert([
+            'email' => 'ada@example.com',
+        ]);
+
+        self::assertTrue(Schema::connection('neo4j')->hasColumn('ColumnProbe', 'email'));
+    }
+
     public function testMigrationRepositoryInstallAndLog(): void
     {
         $repository = new DatabaseMigrationRepository(

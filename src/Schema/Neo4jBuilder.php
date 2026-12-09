@@ -27,6 +27,11 @@ use Neo4j\Neo4jLaravel\Neo4jSchemaGrammar;
  * nodes for that label (SQL DROP TABLE semantics). {@see dropAllTables()} wipes
  * **every** user constraint/index and **all** nodes in the connected database —
  * never call it on a shared Neo4j instance outside tests / migrate:fresh.
+ *
+ * {@see dropColumn} via {@see table()} drops constraints/indexes that reference
+ * the property before REMOVEing it from nodes. Foreign-key blueprint commands
+ * are no-ops (no Neo4j FK DDL). {@see getColumns()} / {@see hasColumn()} reflect
+ * properties on existing nodes, not blueprint declarations.
  */
 final class Neo4jBuilder extends Neo4jSchemaBuilder
 {
@@ -250,6 +255,31 @@ final class Neo4jBuilder extends Neo4jSchemaBuilder
     }
 
     /**
+     * Run blueprint SQL after handling Neo4j-specific drop semantics.
+     *
+     * Blueprint drop / dropIfExists would otherwise compile to an incomplete
+     * node-only DELETE; route them through {@see dropLabel()} instead.
+     * dropColumn removes intersecting constraints/indexes first so REMOVEing
+     * the property cannot leave orphaned schema objects.
+     */
+    #[\Override]
+    protected function build(Blueprint $blueprint): void
+    {
+        foreach ($blueprint->getCommands() as $command) {
+            $name = (string) ($command->name ?? '');
+
+            if ($name === 'drop' || $name === 'dropIfExists') {
+                $this->dropLabel($blueprint->getTable(), ifExists: $name === 'dropIfExists');
+                $command->shouldBeSkipped = true;
+            }
+        }
+
+        $this->dropSchemaObjectsForDroppedColumns($blueprint);
+
+        parent::build($blueprint);
+    }
+
+    /**
      * @param  string  $table  Logical table name (prefix applied once inside)
      */
     private function dropLabel(string $table, bool $ifExists): void
@@ -278,6 +308,54 @@ final class Neo4jBuilder extends Neo4jSchemaBuilder
         }
 
         $this->connection->statement($grammar->compileDeleteNodes($label));
+    }
+
+    /**
+     * Drop constraints/indexes that reference columns about to be REMOVEd.
+     */
+    private function dropSchemaObjectsForDroppedColumns(Blueprint $blueprint): void
+    {
+        $properties = [];
+
+        foreach ($blueprint->getCommands() as $command) {
+            if (($command->name ?? null) !== 'dropColumn') {
+                continue;
+            }
+
+            foreach ((array) ($command->columns ?? []) as $column) {
+                if (is_string($column) && $column !== '') {
+                    $properties[$column] = true;
+                }
+            }
+        }
+
+        if ($properties === []) {
+            return;
+        }
+
+        $label = $this->connection->getTablePrefix().$blueprint->getTable();
+        $propertyList = array_keys($properties);
+
+        /** @var Neo4jSchemaGrammar $grammar */
+        $grammar = $this->grammar;
+
+        foreach ($this->connection->selectFromWriteConnection(
+            $grammar->compileListConstraintNamesForLabelProperties($label, $propertyList)
+        ) as $row) {
+            $name = is_object($row) ? ($row->name ?? null) : ($row['name'] ?? null);
+            if (is_string($name) && $name !== '') {
+                $this->connection->statement($grammar->compileDropConstraint($name));
+            }
+        }
+
+        foreach ($this->connection->selectFromWriteConnection(
+            $grammar->compileListDroppableIndexNamesForLabelProperties($label, $propertyList)
+        ) as $row) {
+            $name = is_object($row) ? ($row->name ?? null) : ($row['name'] ?? null);
+            if (is_string($name) && $name !== '') {
+                $this->connection->statement($grammar->compileDropNamedIndex($name));
+            }
+        }
     }
 
     private function assertBlueprintDefinesSchema(Blueprint $blueprint): void

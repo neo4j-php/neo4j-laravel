@@ -181,6 +181,39 @@ final class Neo4jSchemaGrammarTest extends TestCase
         ])));
     }
 
+    public function testRejectsIncompleteBlueprintDropCompiler(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('Use Schema::connection(\'neo4j\')->drop()');
+
+        (new Neo4jSchemaGrammar())->compileDrop(
+            $this->blueprint('User'),
+            new Fluent(['name' => 'drop'])
+        );
+    }
+
+    public function testCompilesPropertyScopedSchemaListingQueries(): void
+    {
+        $grammar = new Neo4jSchemaGrammar();
+
+        self::assertSame(
+            "SHOW CONSTRAINTS\n"
+            ."YIELD name, labelsOrTypes, properties\n"
+            ."WHERE name IS NOT NULL\n"
+            ."  AND labelsOrTypes IS NOT NULL\n"
+            ."  AND 'User' IN labelsOrTypes\n"
+            ."  AND properties IS NOT NULL\n"
+            ."  AND any(p IN properties WHERE p IN ['email', 'name'])\n"
+            ."RETURN DISTINCT name\n"
+            .'ORDER BY name',
+            $grammar->compileListConstraintNamesForLabelProperties('User', ['email', 'name'])
+        );
+        self::assertStringContainsString(
+            "AND any(p IN properties WHERE p IN ['email'])",
+            $grammar->compileListDroppableIndexNamesForLabelProperties('User', ['email'])
+        );
+    }
+
     public function testForeignKeysAreNoOps(): void
     {
         $blueprint = $this->blueprint('User');

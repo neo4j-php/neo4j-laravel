@@ -6,6 +6,7 @@ use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Database\Schema\Grammars\Grammar;
 use Illuminate\Support\Fluent;
 use InvalidArgumentException;
+use RuntimeException;
 
 /**
  * Compiles Neo4j schema Cypher (indexes, constraints, vector indexes).
@@ -276,10 +277,13 @@ final class Neo4jSchemaGrammar extends Grammar
 
     public function compileDrop(Blueprint $blueprint, Fluent $command): string
     {
-        // Neo4jBuilder::drop() performs multi-step cleanup (constraints, indexes, nodes).
-        // Blueprint::drop() still expects a compiler; this is the fallback when the
-        // blueprint path is used instead of Neo4jBuilder::drop().
-        return $this->compileDeleteNodes($this->label($blueprint));
+        // Node-only DELETE would leave constraints/indexes behind. Schema::drop() /
+        // dropIfExists() (and Neo4jBuilder::build for blueprint drop commands)
+        // run the full multi-step cleanup instead.
+        throw new RuntimeException(
+            'Blueprint drop() cannot compile a complete Neo4j label drop. '
+            .'Use Schema::connection(\'neo4j\')->drop() / dropIfExists().'
+        );
     }
 
     public function compileDropIfExists(Blueprint $blueprint, Fluent $command): string
@@ -499,6 +503,67 @@ CYPHER,
         );
     }
 
+    /**
+     * Constraints on a label whose property list intersects $properties.
+     *
+     * Used by dropColumn() so uniqueness / node-key constraints are removed
+     * before the property is REMOVEd from nodes.
+     *
+     * @param  list<string>  $properties
+     */
+    public function compileListConstraintNamesForLabelProperties(string $label, array $properties): string
+    {
+        $this->assertIdentifier($label);
+        $list = $this->cypherStringList($properties);
+
+        return sprintf(
+            <<<'CYPHER'
+SHOW CONSTRAINTS
+YIELD name, labelsOrTypes, properties
+WHERE name IS NOT NULL
+  AND labelsOrTypes IS NOT NULL
+  AND '%s' IN labelsOrTypes
+  AND properties IS NOT NULL
+  AND any(p IN properties WHERE p IN %s)
+RETURN DISTINCT name
+ORDER BY name
+CYPHER,
+            $label,
+            $list
+        );
+    }
+
+    /**
+     * Droppable indexes on a label whose property list intersects $properties.
+     *
+     * Constraint-backed indexes are skipped (owningConstraint IS NULL); drop the
+     * constraint first and Neo4j removes the backing index.
+     *
+     * @param  list<string>  $properties
+     */
+    public function compileListDroppableIndexNamesForLabelProperties(string $label, array $properties): string
+    {
+        $this->assertIdentifier($label);
+        $list = $this->cypherStringList($properties);
+
+        return sprintf(
+            <<<'CYPHER'
+SHOW INDEXES
+YIELD name, type, labelsOrTypes, properties, owningConstraint
+WHERE type <> 'LOOKUP'
+  AND name IS NOT NULL
+  AND owningConstraint IS NULL
+  AND labelsOrTypes IS NOT NULL
+  AND '%s' IN labelsOrTypes
+  AND properties IS NOT NULL
+  AND any(p IN properties WHERE p IN %s)
+RETURN DISTINCT name
+ORDER BY name
+CYPHER,
+            $label,
+            $list
+        );
+    }
 
     public function compileDropNamedIndex(string $name): string
     {
@@ -620,6 +685,25 @@ CYPHER,
         }
 
         return implode(', ', $parts);
+    }
+
+    /**
+     * @param  list<string>  $values
+     */
+    private function cypherStringList(array $values): string
+    {
+        if ($values === []) {
+            throw new InvalidArgumentException('At least one property is required.');
+        }
+
+        $literals = [];
+
+        foreach ($values as $value) {
+            $this->assertIdentifier($value);
+            $literals[] = "'".$value."'";
+        }
+
+        return '['.implode(', ', $literals).']';
     }
 
     private function assertIdentifier(string $identifier): void
