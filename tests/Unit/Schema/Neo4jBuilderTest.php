@@ -58,6 +58,7 @@ final class Neo4jBuilderTest extends TestCase
         $builder = $this->builder($client);
 
         self::assertTrue($builder->hasTable('User'));
+        self::assertFalse($builder->hasTable('user'));
         self::assertFalse($builder->hasTable('Movie'));
     }
 
