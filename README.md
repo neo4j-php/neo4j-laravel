@@ -587,8 +587,7 @@ This package reuses Laravel's original `Migrator` and Artisan commands. Prefer g
 Laravel's `Migrator` and Artisan commands stay unchanged. The only Neo4j-specific piece for history is a thin `MigrationRepositoryInterface` adapter:
 
 - **History CRUD** goes through the existing query builder on label `:_LaravelMigration` (`migration`, `batch`, `migrated_at`), with a uniqueness constraint on `migration`.
-- **Default Neo4j history binding** is `Neo4jMigrationRepository` (via a connection-aware wrapper). SQL connections still use Laravel's `DatabaseMigrationRepository`.
-- **Phase 1 SQL Schema APIs** (`create()` / `hasTable()` / `drop()`) also make the stock `DatabaseMigrationRepository` *capable* of install/log against Neo4j, but Artisan `migrate` does **not** switch to it — Neo4j connections keep `Neo4jMigrationRepository`.
+- **Stock `DatabaseMigrationRepository` is not used for Neo4j** — history uses `Neo4jMigrationRepository`. SQL connections still use Laravel's repository via a connection-aware wrapper.
 - **Eloquent models are not used for history** — the Migrator talks to the repository contract, and `HasNeo4jConnection` would auto-assign UUID ids that Laravel's `log()` does not supply.
 - **Schema API** supports both graph-native (`node()` / `relationship()`) and Phase 1 SQL-style (`create()` / `hasTable()` / `drop()`) via `Neo4jSchemaBuilder`. No custom `Neo4jMigrator` and no replacement Artisan commands.
 
@@ -695,12 +694,9 @@ php artisan migrate:reset --database=neo4j
 | Topic | Detail |
 | --- | --- |
 | Typed blueprint columns | Not materialized as node properties — only constraints/indexes are created |
-| `hasColumn()` / `getColumns()` | Reflect properties present on **existing nodes** (`db.schema.nodeTypeProperties`), not blueprint declarations. After `Schema::create()` with no nodes, columns look empty until data is written |
-| Foreign keys | `foreign()` / `dropForeign()` are no-ops — Neo4j has no FK DDL; model graph edges in data (`matchRelationship()`) |
-| `dropColumn()` | Drops constraints/indexes that reference the property, then `REMOVE`s it from nodes |
 | Schema transactions | Neo4j DDL is not wrapped in Bolt transactions by the Migrator (`supportsSchemaTransactions` is false) |
 | Graph-native rollback | Dropping indexes/constraints via `dropIndex()` / `dropConstraint()` does **not** delete nodes or relationships |
-| SQL-style `drop()` | **Does** `DETACH DELETE` nodes for that label (unlike graph-native drops). Prefer `Schema::drop()` / `dropIfExists()` over blueprint-only drop compilers |
+| SQL-style `drop()` | **Does** `DETACH DELETE` nodes for that label (unlike graph-native drops) |
 | Labels as data | Defining a node label never creates nodes by itself |
 | History label | Fixed internal label `:_LaravelMigration` (isolated per Neo4j connection/database) |
 | Supported Neo4j | Index/constraint Cypher targets Neo4j 5.x (CI uses 5.22) |
@@ -798,7 +794,6 @@ In SPA / API apps, ensure `storage/debugbar` is writable and inspect the API req
 | `NEO4J_QUERY_CHANNEL` seems ignored | Channel name must exist under `logging.channels`; otherwise the package falls back to the default logger |
 | Unsupported PHP / Laravel | PHP 8.2+ and Illuminate 12–13 are required by Composer |
 | `Neo4j Schema::create() requires at least one primary, unique, index, or fulltext` | Add a primary/unique/index/fulltext so `hasTable()` can see the label; typed columns alone are not materialized. Or use graph-native `node()` / `relationship()` |
-| `hasColumn()` false right after `Schema::create()` | Expected until nodes exist — columns come from live node properties, not the blueprint. Insert data (or skip `hasColumn` checks for empty labels) |
 | Migration history / constraint errors | Ensure the Neo4j user can create constraints; run `migrate` with `--database=neo4j`; history lives under `:_LaravelMigration` |
 
 Open an issue: [github.com/neo4j-php/neo4j-laravel/issues](https://github.com/neo4j-php/neo4j-laravel/issues).
