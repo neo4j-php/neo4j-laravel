@@ -214,6 +214,34 @@ final class Neo4jSchemaMigrationTest extends TestCase
         ]);
     }
 
+    public function testGetSchemaStatusReflectsCreatedSchema(): void
+    {
+        $schema = Schema::connection('neo4j');
+
+        $schema->create('User', function (Blueprint $table): void {
+            $table->string('email')->unique();
+            $table->string('name')->index();
+        });
+
+        $status = $schema->getSchemaStatus('User');
+
+        self::assertContains('User', $status['labels']);
+        self::assertSame('User', $status['label']);
+        self::assertContains('user_email_unique', array_column($status['constraints'], 'name'));
+        self::assertContains('user_email_unique', array_column($status['indexes'], 'name'));
+        self::assertContains('user_name_index', array_column($status['indexes'], 'name'));
+        // No nodes yet, so no observed properties.
+        self::assertSame([], $status['columns']);
+    }
+
+    public function testGetEditionDetectsServerEdition(): void
+    {
+        $schema = Schema::connection('neo4j');
+
+        self::assertContains($schema->getEdition(), ['community', 'enterprise']);
+        self::assertSame($schema->getEdition() !== 'community', $schema->supportsMultiDatabase());
+    }
+
     public function testCreateDatabaseReportsEnterpriseRequirementOnCommunity(): void
     {
         try {

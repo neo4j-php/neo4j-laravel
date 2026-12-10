@@ -400,6 +400,14 @@ final class Neo4jSchemaGrammar extends Grammar
     }
 
     /**
+     * Server edition probe (`community` / `enterprise`) used before multi-database DDL.
+     */
+    public function compileEdition(): string
+    {
+        return 'CALL dbms.components() YIELD name, edition WHERE name = \'Neo4j Kernel\' RETURN edition';
+    }
+
+    /**
      * @param  mixed  $schema  Unused; accepted for Laravel 13 Grammar compatibility.
      */
     public function compileTables($schema = null): string

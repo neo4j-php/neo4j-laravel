@@ -301,6 +301,60 @@ final class Neo4jSchemaBuilderTest extends TestCase
         $builder->createDatabase('analytics');
     }
 
+    public function testGetEditionReadsServerEdition(): void
+    {
+        $builder = $this->editionBuilder('Community');
+
+        self::assertSame('community', $builder->getEdition());
+        self::assertFalse($builder->supportsMultiDatabase());
+    }
+
+    public function testGetEditionIsNullWhenUndetectable(): void
+    {
+        $builder = $this->connection(
+            readHandler: fn (): SummarizedResult => $this->summarizedResult([])
+        )->getSchemaBuilder();
+
+        self::assertNull($builder->getEdition());
+        // Unknown edition: let the server decide.
+        self::assertTrue($builder->supportsMultiDatabase());
+    }
+
+    public function testCreateDatabaseFailsFastOnDetectedCommunityEdition(): void
+    {
+        $builder = $this->editionBuilder('community');
+
+        try {
+            $builder->createDatabase('analytics');
+            self::fail('Expected RuntimeException');
+        } catch (RuntimeException $e) {
+            self::assertStringContainsString('requires Neo4j Enterprise Edition', $e->getMessage());
+        }
+
+        self::assertSame([], $this->statements, 'No CREATE DATABASE should be sent on Community.');
+    }
+
+    public function testDropDatabaseIfExistsFailsFastOnDetectedCommunityEdition(): void
+    {
+        $builder = $this->editionBuilder('community');
+
+        try {
+            $builder->dropDatabaseIfExists('analytics');
+            self::fail('Expected RuntimeException');
+        } catch (RuntimeException $e) {
+            self::assertStringContainsString('requires Neo4j Enterprise Edition', $e->getMessage());
+        }
+
+        self::assertSame([], $this->statements);
+    }
+
+    public function testCreateDatabaseRunsOnEnterpriseEdition(): void
+    {
+        $this->editionBuilder('enterprise')->createDatabase('analytics');
+
+        self::assertSame(['CREATE DATABASE analytics IF NOT EXISTS'], $this->statements);
+    }
+
     public function testGetForeignKeysReturnsEmptyList(): void
     {
         self::assertSame([], $this->connection()->getSchemaBuilder()->getForeignKeys('User'));
@@ -397,6 +451,19 @@ final class Neo4jSchemaBuilderTest extends TestCase
         self::assertSame('email', $status['columns'][0]['name']);
         self::assertSame('user_email_unique', $status['indexes'][0]['name']);
         self::assertTrue($status['indexes'][0]['unique']);
+    }
+
+    private function editionBuilder(string $edition): Neo4jSchemaBuilder
+    {
+        return $this->connection(
+            readHandler: function (string $cypher) use ($edition): SummarizedResult {
+                if (str_contains($cypher, 'dbms.components')) {
+                    return $this->summarizedResult([new CypherMap(['edition' => $edition])]);
+                }
+
+                return $this->summarizedResult([]);
+            }
+        )->getSchemaBuilder();
     }
 
     /**

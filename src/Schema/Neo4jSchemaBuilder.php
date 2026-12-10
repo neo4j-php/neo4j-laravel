@@ -423,6 +423,8 @@ class Neo4jSchemaBuilder extends Builder
     #[\Override]
     public function createDatabase($name): bool
     {
+        $this->assertMultiDatabaseSupported('createDatabase');
+
         try {
             return $this->connection->statement(
                 $this->grammar()->compileCreateDatabase($name, $this->connection)
@@ -430,6 +432,43 @@ class Neo4jSchemaBuilder extends Builder
         } catch (Throwable $e) {
             throw $this->rewriteMultiDatabaseException($e, 'createDatabase');
         }
+    }
+
+    /**
+     * Neo4j server edition (`community` or `enterprise`), lowercased.
+     *
+     * Returns null when the edition cannot be determined (for example the user
+     * lacks permission to call `dbms.components()`); callers should then fall
+     * back to the server's own error.
+     */
+    public function getEdition(): ?string
+    {
+        try {
+            $rows = $this->connection->selectFromWriteConnection($this->grammar()->compileEdition());
+        } catch (Throwable) {
+            return null;
+        }
+
+        foreach ($rows as $row) {
+            $edition = is_object($row) ? ($row->edition ?? null) : ($row['edition'] ?? null);
+
+            if (is_string($edition) && $edition !== '') {
+                return strtolower($edition);
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Whether `CREATE DATABASE` / `DROP DATABASE` can work on this server.
+     *
+     * False only when the edition is positively detected as Community. An
+     * unknown edition is treated as supported so the server can decide.
+     */
+    public function supportsMultiDatabase(): bool
+    {
+        return $this->getEdition() !== 'community';
     }
 
     /**
@@ -445,6 +484,8 @@ class Neo4jSchemaBuilder extends Builder
     #[\Override]
     public function dropDatabaseIfExists($name): bool
     {
+        $this->assertMultiDatabaseSupported('dropDatabaseIfExists');
+
         try {
             return $this->connection->statement(
                 $this->grammar()->compileDropDatabaseIfExists($name)
@@ -486,17 +527,34 @@ class Neo4jSchemaBuilder extends Builder
     }
 
     /**
+     * Fail fast (before sending DDL) when the server is positively Community.
+     *
+     * @throws RuntimeException
+     */
+    private function assertMultiDatabaseSupported(string $method): void
+    {
+        if ($this->getEdition() === 'community') {
+            throw $this->enterpriseRequiredException($method);
+        }
+    }
+
+    private function enterpriseRequiredException(string $method, ?Throwable $previous = null): RuntimeException
+    {
+        return new RuntimeException(
+            "Schema::{$method}() requires Neo4j Enterprise Edition (multi-database). "
+            .'Community Edition does not support CREATE DATABASE / DROP DATABASE. '
+            .'There is no Community fallback in this driver.',
+            previous: $previous
+        );
+    }
+
+    /**
      * @throws RuntimeException|Throwable
      */
     private function rewriteMultiDatabaseException(Throwable $e, string $method): never
     {
         if ($this->isMultiDatabaseUnsupported($e)) {
-            throw new RuntimeException(
-                "Schema::{$method}() requires Neo4j Enterprise Edition (multi-database). "
-                .'Community Edition does not support CREATE DATABASE / DROP DATABASE. '
-                .'There is no Community fallback in this driver.',
-                previous: $e
-            );
+            throw $this->enterpriseRequiredException($method, $e);
         }
 
         throw $e;

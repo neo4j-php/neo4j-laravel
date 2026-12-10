@@ -690,8 +690,9 @@ $schema->getSchemaStatus('User');  // same, plus columns + indexes for that labe
 ```
 
 ```bash
-php artisan neo4j:schema
-php artisan neo4j:schema User --database=neo4j
+php artisan neo4j:schema                       # labels, relationship types, constraints
+php artisan neo4j:schema User --database=neo4j # plus observed columns + indexes for :User
+php artisan neo4j:schema --json                # machine-readable schema dump (tooling / CI)
 ```
 
 > [!NOTE]
@@ -719,7 +720,14 @@ Schema::connection('neo4j')->drop('User');
 
 ### Create / drop database
 
-`Schema::connection('neo4j')->createDatabase('analytics')` and `dropDatabaseIfExists('analytics')` compile to Neo4j multi-database Cypher. That feature is **Enterprise Edition only**. On Community, the driver throws a clear `RuntimeException` explaining the Enterprise requirement (instead of a raw `UnsupportedAdministrationCommand`). There is no Community fallback.
+`Schema::connection('neo4j')->createDatabase('analytics')` and `dropDatabaseIfExists('analytics')` compile to Neo4j multi-database Cypher. That feature is **Enterprise Edition only**. The driver detects the server edition first (`CALL dbms.components()`) and, on Community, throws a clear `RuntimeException` explaining the Enterprise requirement **before sending any DDL**. If the edition cannot be detected (for example the user may not call `dbms.components()`), the statement is still attempted and a raw `UnsupportedAdministrationCommand` is rewritten into the same message. There is no Community fallback.
+
+```php
+$schema = Schema::connection('neo4j');
+
+$schema->getEdition();            // 'community' | 'enterprise' | null (undetectable)
+$schema->supportsMultiDatabase(); // false only when Community is positively detected
+```
 
 ### Run, status, and rollback
 
