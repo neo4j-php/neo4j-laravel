@@ -112,6 +112,10 @@ final class Neo4jServiceProvider extends ServiceProvider
 
     public function boot(): void
     {
+        $this->publishes([
+            dirname(__DIR__).'/stubs' => $this->app->basePath('stubs/neo4j-laravel'),
+        ], 'neo4j-laravel-stubs');
+
         $this->app->terminating(function (): void {
             Neo4jQueryLogAfterRequest::flush($this->app);
         });

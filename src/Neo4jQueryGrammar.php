@@ -5,6 +5,7 @@ namespace Neo4j\Neo4jLaravel;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Database\Query\Grammars\Grammar;
 use InvalidArgumentException;
+use Neo4j\Neo4jLaravel\Support\Neo4jSchemaNames;
 use RuntimeException;
 use WikibaseSolutions\CypherDSL\Expressions\Operators\In;
 use WikibaseSolutions\CypherDSL\Expressions\Parameter;
@@ -1416,9 +1417,9 @@ final class Neo4jQueryGrammar extends Grammar
         }
 
         // from() may carry an alias ("Document as d"); the index belongs to the label.
+        // Same convention as Schema::node()->vector() / Neo4jSchemaNames::vectorIndex().
         $label = $this->parseTableName($query->from)['name'];
-        $from = strtolower(str_replace(':', '_', $label));
-        $name = $from.'_'.$column;
+        $name = Neo4jSchemaNames::vectorIndex($label, $column);
         $this->assertIdentifier($name);
 
         return $name;

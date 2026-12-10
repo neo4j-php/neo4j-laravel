@@ -1,0 +1,41 @@
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Support\Facades\Schema;
+use Neo4j\Neo4jLaravel\Support\Neo4jSchemaNames;
+
+/**
+ * Graph-native schema for Eloquent Neo4j models + optional embedding index.
+ *
+ * Replace Label / property names to match your Neo4jModel.
+ * Vector index default name matches whereVectorSimilarTo() ({label}_{property}).
+ */
+return new class extends Migration
+{
+    private const LABEL = 'Document';
+
+    private const EMBEDDING_PROPERTY = 'embedding';
+
+    private const EMBEDDING_DIMENSIONS = 1536;
+
+    public function up(): void
+    {
+        Schema::connection('neo4j')->node(self::LABEL, function ($node): void {
+            $node->unique('id'); // Eloquent UUID primary key
+            // $node->unique('email');
+            // $node->index('user_id'); // FK-style property for joins
+            $node->vector(self::EMBEDDING_PROPERTY, self::EMBEDDING_DIMENSIONS); // cosine default
+            // $node->vector(self::EMBEDDING_PROPERTY, self::EMBEDDING_DIMENSIONS, 'euclidean');
+        });
+    }
+
+    public function down(): void
+    {
+        $schema = Schema::connection('neo4j');
+
+        $schema->dropIndex(Neo4jSchemaNames::vectorIndex(self::LABEL, self::EMBEDDING_PROPERTY));
+        $schema->dropConstraint(Neo4jSchemaNames::constraint(self::LABEL, ['id'], 'unique'));
+        // $schema->dropConstraint(Neo4jSchemaNames::constraint(self::LABEL, ['email'], 'unique'));
+        // $schema->dropIndex(Neo4jSchemaNames::index(self::LABEL, ['user_id']));
+    }
+};
