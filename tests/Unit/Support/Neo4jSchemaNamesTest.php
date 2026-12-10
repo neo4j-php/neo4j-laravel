@@ -30,6 +30,14 @@ final class Neo4jSchemaNamesTest extends TestCase
         self::assertSame('acted_in_role_index', Neo4jSchemaNames::index('ACTED_IN', ['role']));
     }
 
+    public function testConstraintAndIndexNamesLowercaseProperties(): void
+    {
+        // Must match the names generated before Neo4jSchemaNames existed, so existing
+        // constraints/indexes are not duplicated and dropConstraint() keeps working.
+        self::assertSame('person_createdat_unique', Neo4jSchemaNames::constraint('Person', ['createdAt'], 'unique'));
+        self::assertSame('person_firstname_lastname_index', Neo4jSchemaNames::index('Person', ['firstName', 'lastName']));
+    }
+
     public function testVectorIndexMatchesWhereVectorSimilarToConvention(): void
     {
         self::assertSame('document_embedding', Neo4jSchemaNames::vectorIndex('Document', 'embedding'));

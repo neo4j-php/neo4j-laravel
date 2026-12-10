@@ -85,6 +85,10 @@ final class Neo4jSchemaNames
             return $base.'_'.$suffix;
         }
 
-        return $base.'_'.implode('_', array_map('strval', $properties)).'_'.$suffix;
+        // Lowercase the whole name (properties included) so default constraint /
+        // index names stay identical to the pre-#38 behaviour, e.g. `createdAt`
+        // still yields `person_createdat_unique`. Only vector index names keep the
+        // property's case, because whereVectorSimilarTo() looks them up verbatim.
+        return strtolower($base.'_'.implode('_', array_map('strval', $properties)).'_'.$suffix);
     }
 }

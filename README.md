@@ -574,7 +574,7 @@ Document::query()
     ->get();
 ```
 
-Index naming convention (shared by migrations and queries): `{label}_{property}` in lowercase — e.g. `Document` + `embedding` → `document_embedding`. Override with the 4th arg to `vector()` or `useVectorIndex('custom_name')` on the query.
+Index naming convention (shared by migrations and queries): `{label}_{property}` (label lowercased, property name as written) — e.g. `Document` + `embedding` → `document_embedding`. Override with the 4th arg to `vector()` or `useVectorIndex('custom_name')` on the query.
 
 The search vector can be a float array, a Laravel `Collection`, any `Arrayable`, or a Neo4j list. Passing a **string** embeds the text through Laravel's `Stringable::toEmbeddings` macro, which `laravel/ai` registers. Without that macro, string input throws an `InvalidArgumentException`; this package does not depend on `laravel/ai` and does not call an embedding provider itself.
 
