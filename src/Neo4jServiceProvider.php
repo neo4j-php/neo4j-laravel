@@ -12,6 +12,7 @@ use Laudis\Neo4j\Contracts\ClientInterface;
 use Laudis\Neo4j\Contracts\DriverInterface;
 use Laudis\Neo4j\Contracts\SessionInterface;
 use Laudis\Neo4j\Contracts\TransactionInterface;
+use Neo4j\Neo4jLaravel\Console\ShowNeo4jSchemaCommand;
 use Neo4j\Neo4jLaravel\Logging\Neo4jQueryLogAfterRequest;
 use Neo4j\Neo4jLaravel\Migrations\ConnectionAwareMigrationRepository;
 use Neo4j\Neo4jLaravel\Migrations\Neo4jMigrationRepository;
@@ -112,6 +113,12 @@ final class Neo4jServiceProvider extends ServiceProvider
 
     public function boot(): void
     {
+        if ($this->app->runningInConsole()) {
+            $this->commands([
+                ShowNeo4jSchemaCommand::class,
+            ]);
+        }
+
         $this->app->terminating(function (): void {
             Neo4jQueryLogAfterRequest::flush($this->app);
         });
