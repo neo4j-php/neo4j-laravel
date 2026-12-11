@@ -148,6 +148,50 @@ final class Neo4jSchemaMigrationTest extends TestCase
         self::assertSame([], $connection->table('Movie')->get()->all());
     }
 
+    public function testBlueprintDropRemovesNodesConstraintsAndIndexes(): void
+    {
+        $schema = Schema::connection('neo4j');
+        $connection = $this->app->make('db')->connection('neo4j');
+
+        $schema->create('Film', function (Blueprint $table): void {
+            $table->string('title')->unique();
+            $table->integer('year')->index();
+        });
+        $connection->table('Film')->insert(['title' => 'Alien', 'year' => 1979]);
+
+        $schema->table('Film', function (Blueprint $table): void {
+            $table->drop();
+        });
+
+        self::assertFalse($schema->hasTable('Film'));
+        self::assertSame([], $connection->table('Film')->get()->all());
+        self::assertSame([], $this->schemaNamesForLabel('Film'));
+    }
+
+    public function testDropColumnRemovesConstraintsAndIndexesOnThatProperty(): void
+    {
+        $schema = Schema::connection('neo4j');
+        $connection = $this->app->make('db')->connection('neo4j');
+
+        $schema->create('Customer', function (Blueprint $table): void {
+            $table->string('email')->unique();
+            $table->string('name')->index();
+        });
+        $connection->table('Customer')->insert(['email' => 'a@example.com', 'name' => 'Ada']);
+
+        $schema->table('Customer', function (Blueprint $table): void {
+            $table->dropColumn('email');
+        });
+
+        $remaining = $this->schemaNamesForLabel('Customer');
+        self::assertNotContains('customer_email_unique', $remaining);
+        self::assertContains('customer_name_index', $remaining);
+
+        $row = (array) $connection->table('Customer')->first();
+        self::assertSame('Ada', $row['name']);
+        self::assertArrayNotHasKey('email', $row);
+    }
+
     public function testMigrationRepositoryInstallAndLog(): void
     {
         $repository = new DatabaseMigrationRepository(
@@ -167,5 +211,30 @@ final class Neo4jSchemaMigrationTest extends TestCase
 
         self::assertSame(['2026_01_01_000000_create_users'], $repository->getRan());
         self::assertSame(1, $repository->getLastBatchNumber());
+    }
+
+    /**
+     * Names of user constraints/indexes that target the given label.
+     *
+     * @return list<string>
+     */
+    private function schemaNamesForLabel(string $label): array
+    {
+        $connection = Schema::connection('neo4j')->getConnection();
+        $names = [];
+
+        // SHOW ... cannot take bindings, so the (test-controlled) label is embedded.
+        foreach ([
+            "SHOW CONSTRAINTS YIELD name, labelsOrTypes WHERE '{$label}' IN labelsOrTypes RETURN name AS name",
+            "SHOW INDEXES YIELD name, type, labelsOrTypes WHERE type <> 'LOOKUP' AND '{$label}' IN labelsOrTypes RETURN name AS name",
+        ] as $cypher) {
+            foreach ($connection->select($cypher) as $row) {
+                $names[] = (string) $row->name;
+            }
+        }
+
+        sort($names);
+
+        return $names;
     }
 }
