@@ -667,6 +667,8 @@ Schema::connection('neo4j')->create('Post', function (Blueprint $table) {
 | --- | --- |
 | `dropIndex()` / `dropConstraint()` | Named schema object only — **does not** delete nodes |
 | `drop('User')` / `dropIfExists('User')` | Constraints and indexes for that label, then **`DETACH DELETE` all `:User` nodes** (SQL `DROP TABLE` semantics — data goes too) |
+| `Schema::table('User', fn ($t) => $t->drop())` / `->dropIfExists()` | Same as `drop()` / `dropIfExists()` above — Blueprint drop commands take the full cleanup path, not a node-only delete |
+| `Schema::table('User', fn ($t) => $t->dropColumn('email'))` | Constraints and indexes that reference `email` on that label, then `REMOVE n.email` from existing nodes (nodes themselves are kept) |
 | `dropAllTables()` | **All** user constraints/indexes, then **`MATCH (n) DETACH DELETE n`** — wipes the connected database |
 
 > [!WARNING]

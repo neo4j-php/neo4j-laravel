@@ -189,6 +189,47 @@ final class Neo4jSchemaGrammarTest extends TestCase
         self::assertNull($grammar->compileDropForeign($blueprint, new Fluent()));
     }
 
+    public function testBlueprintDropCompilerRejectsIncompleteNodeOnlyDrop(): void
+    {
+        $grammar = new Neo4jSchemaGrammar();
+        $blueprint = $this->blueprint('Movie');
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('Blueprint drop() cannot compile a complete Neo4j label drop');
+
+        $grammar->compileDrop($blueprint, new Fluent(['name' => 'drop']));
+    }
+
+    public function testCompilesListConstraintAndIndexNamesForLabelProperties(): void
+    {
+        $grammar = new Neo4jSchemaGrammar();
+
+        $constraints = $grammar->compileListConstraintNamesForLabelProperties('User', ['email', 'name']);
+        self::assertStringContainsString('SHOW CONSTRAINTS', $constraints);
+        self::assertStringContainsString("'User' IN labelsOrTypes", $constraints);
+        self::assertStringContainsString("p IN ['email', 'name']", $constraints);
+
+        $indexes = $grammar->compileListDroppableIndexNamesForLabelProperties('User', ['email']);
+        self::assertStringContainsString('SHOW INDEXES', $indexes);
+        self::assertStringContainsString('owningConstraint IS NULL', $indexes);
+        self::assertStringContainsString("p IN ['email']", $indexes);
+    }
+
+    public function testListNamesForLabelPropertiesRejectsEmptyOrInvalidProperties(): void
+    {
+        $grammar = new Neo4jSchemaGrammar();
+
+        try {
+            $grammar->compileListConstraintNamesForLabelProperties('User', []);
+            self::fail('Expected empty property list to be rejected.');
+        } catch (InvalidArgumentException) {
+            // expected
+        }
+
+        $this->expectException(InvalidArgumentException::class);
+        $grammar->compileListDroppableIndexNamesForLabelProperties('User', ["x'] OR true //"]);
+    }
+
     public function testRejectsInvalidLabelOnCreate(): void
     {
         $this->expectException(InvalidArgumentException::class);

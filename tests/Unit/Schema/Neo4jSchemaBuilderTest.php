@@ -136,6 +136,92 @@ final class Neo4jSchemaBuilderTest extends TestCase
         self::assertSame([], $this->statements);
     }
 
+    public function testBlueprintDropRunsFullCleanupInsteadOfNodeOnlyDelete(): void
+    {
+        $builder = $this->connection(
+            readHandler: function (string $cypher): SummarizedResult {
+                if (str_contains($cypher, 'SHOW CONSTRAINTS')) {
+                    return $this->summarizedResult([new CypherMap(['name' => 'movie_title_unique'])]);
+                }
+
+                if (str_contains($cypher, 'SHOW INDEXES')) {
+                    return $this->summarizedResult([new CypherMap(['name' => 'movie_year_index'])]);
+                }
+
+                return $this->summarizedResult([]);
+            }
+        )->getSchemaBuilder();
+
+        $builder->table('Movie', function (Blueprint $table): void {
+            $table->drop();
+        });
+
+        self::assertSame([
+            'DROP CONSTRAINT movie_title_unique IF EXISTS',
+            'DROP INDEX movie_year_index IF EXISTS',
+            'MATCH (n:Movie) DETACH DELETE n',
+        ], $this->statements);
+    }
+
+    public function testBlueprintDropIfExistsIsNoOpWhenLabelIsMissing(): void
+    {
+        $builder = $this->connection(
+            readHandler: fn (): SummarizedResult => $this->summarizedResult([])
+        )->getSchemaBuilder();
+
+        $builder->table('DoesNotExist', function (Blueprint $table): void {
+            $table->dropIfExists();
+        });
+
+        self::assertSame([], $this->statements);
+    }
+
+    public function testDropColumnDropsConstraintsAndIndexesBeforeRemovingProperty(): void
+    {
+        $builder = $this->connection(
+            readHandler: function (string $cypher): SummarizedResult {
+                if (str_contains($cypher, 'SHOW CONSTRAINTS')) {
+                    return $this->summarizedResult([new CypherMap(['name' => 'user_email_unique'])]);
+                }
+
+                if (str_contains($cypher, 'SHOW INDEXES')) {
+                    return $this->summarizedResult([new CypherMap(['name' => 'user_email_fulltext'])]);
+                }
+
+                return $this->summarizedResult([]);
+            }
+        )->getSchemaBuilder();
+
+        $builder->table('User', function (Blueprint $table): void {
+            $table->dropColumn('email');
+        });
+
+        self::assertSame([
+            'DROP CONSTRAINT user_email_unique IF EXISTS',
+            'DROP INDEX user_email_fulltext IF EXISTS',
+            'MATCH (n:User) WHERE n.email IS NOT NULL REMOVE n.email',
+        ], $this->statements);
+
+        $lookups = implode("\n", $this->reads);
+        self::assertStringContainsString("'User' IN labelsOrTypes", $lookups);
+        self::assertStringContainsString("p IN ['email']", $lookups);
+    }
+
+    public function testDropColumnWithoutSchemaObjectsOnlyRemovesProperty(): void
+    {
+        $builder = $this->connection(
+            readHandler: fn (): SummarizedResult => $this->summarizedResult([])
+        )->getSchemaBuilder();
+
+        $builder->table('User', function (Blueprint $table): void {
+            $table->dropColumn(['nickname']);
+        });
+
+        self::assertSame([
+            'MATCH (n:User) WHERE n.nickname IS NOT NULL REMOVE n.nickname',
+        ], $this->statements);
+    }
+
     /**
      * @param  (callable(string): SummarizedResult)|null  $readHandler
      */
