@@ -19,7 +19,16 @@ use WikibaseSolutions\CypherDSL\Types\PropertyTypes\BooleanType;
  * Supported today (select path):
  *   - from() / table() -> MATCH (n:Label)
  *   - join()           -> MATCH (n:Label), (join:JoinLabel) + equality WHERE
- *                        (cartesian-product style; inner/cross only)
+ *                        (cartesian-product style for inner/cross)
+ *   - leftJoin()       -> MATCH (n) OPTIONAL MATCH (join) WHERE <ON>
+ *   - rightJoin()      -> MATCH (join) OPTIONAL MATCH (n) WHERE <ON>
+ *                        (a rightJoin cannot be combined with other joins; only one per query)
+ *                        count(*) on a right join stays count(*) so null n rows count
+ *                        Join variables must be unique and must not be "n". A self-join
+ *                        needs an alias on at least one side, as in SQL: the bare label
+ *                        names whichever side is unaliased. With an outer join the same label
+ *                        cannot be joined twice under different aliases; inner-only
+ *                        queries keep allowing that, and skip an identical repeated join
  *   - matchRelationship(type, relatedLabel) -> MATCH (n:Label)-[rel:Type]-(related:Related)
  *     (direction markers Type> / <Type; optional WHERE-only related-node closure;
  *      further calls add patterns that share n)
@@ -42,6 +51,8 @@ use WikibaseSolutions\CypherDSL\Types\PropertyTypes\BooleanType;
  *   - union / unionAll
  *   - whereIn / whereNotIn with subquery -> IN COLLECT { ... }
  *   - whereExists / whereNotExists -> EXISTS { ... } / NOT EXISTS { ... }
+ *                        (the subquery may contain inner joins, e.g. belongsToMany pivots)
+ *   - selectSub(count(*)) -> COUNT { ... } AS alias (Eloquent withCount)
  *   - insert   -> CREATE
  *   - update   -> MATCH / SET (including increment/decrement expressions)
  *   - delete   -> MATCH / DETACH DELETE
@@ -134,6 +145,10 @@ final class Neo4jQueryGrammar extends Grammar
                 throw new RuntimeException('matchRelationship() cannot be combined with whereVectorSimilarTo().');
             }
 
+            if ($this->hasSubquerySelect($query)) {
+                throw new RuntimeException('withCount()/selectSub() cannot be combined with whereVectorSimilarTo() on Neo4j Query Builder yet.');
+            }
+
             if (! empty($query->unions) || ! empty($query->groups) || ! empty($query->havings) || $query->aggregate !== null) {
                 throw new RuntimeException('Vector similarity queries cannot be combined with union, groupBy, having, or aggregates.');
             }
@@ -174,12 +189,31 @@ final class Neo4jQueryGrammar extends Grammar
             throw new RuntimeException('Joins cannot be combined with whereVectorSimilarTo().');
         }
 
-        $variables = $this->compileVariableMap($query);
-        $prefix = $this->compileMatchPrefix($query);
-        $where = $this->compileWhereExpression($this->mergeJoinWheres($query), $variables);
+        if (! empty($query->joins) && $this->graphRelationships($query) !== []) {
+            throw new RuntimeException('matchRelationship() cannot be combined with join() on Neo4j Query Builder.');
+        }
 
-        if ($where !== null) {
-            $prefix .= ' '.Query::new()->where($where)->build();
+        $variables = $this->compileVariableMap($query);
+
+        $plainSelect = $query->aggregate === null && empty($query->groups) && empty($query->havings);
+
+        if (! $plainSelect && $this->hasSubquerySelect($query)) {
+            throw new RuntimeException('withCount()/selectSub() cannot be combined with aggregates, groupBy or having on Neo4j Query Builder yet.');
+        }
+
+        // Laravel numbers bindings select-first, so compile the select list before
+        // the MATCH/WHERE: parameters inside select subqueries then keep that order.
+        $returnClause = $plainSelect ? $this->compileReturnClause($query, $variables) : null;
+
+        if ($this->hasOuterJoins($query)) {
+            $prefix = $this->compileOuterJoinMatchPrefix($query, $variables);
+        } else {
+            $prefix = $this->compileMatchPrefix($query);
+            $where = $this->compileWhereExpression($this->mergeJoinWheres($query), $variables);
+
+            if ($where !== null) {
+                $prefix .= ' '.Query::new()->where($where)->build();
+            }
         }
 
         if ($query->aggregate !== null) {
@@ -194,7 +228,7 @@ final class Neo4jQueryGrammar extends Grammar
             return $this->compileGroupedSelect($query, $prefix, $variables);
         }
 
-        $cypher = $prefix.' RETURN '.$this->compileReturnClause($query, $variables);
+        $cypher = $prefix.' RETURN '.($returnClause ?? $this->compileReturnClause($query, $variables));
 
         $orders = $this->compileOrders($query, $query->orders ?? []);
         if ($orders !== '') {
@@ -238,6 +272,16 @@ final class Neo4jQueryGrammar extends Grammar
      *
      * Primary from()/alias mappings are never overwritten when the related
      * label matches the from label — use the related alias for the other node.
+     * Joins that reuse a Cypher variable for a different label, alias the join
+     * as "n", or join the from() label with neither side aliased throw instead of
+     * compiling. A self-join follows SQL naming: the from() alias always maps to
+     * "n", and the bare label maps to whichever side is unaliased.
+     *
+     * Queries with only inner/cross joins keep the lenient behaviour they always
+     * had: repeating an identical join (same variable and label) is a no-op, and
+     * one label may be joined under several aliases (the bare label then maps to
+     * the last one). Queries with a leftJoin()/rightJoin() are strict about both,
+     * because OPTIONAL MATCH needs one unambiguous variable per join.
      *
      * @return array<string, string>
      */
@@ -249,26 +293,37 @@ final class Neo4jQueryGrammar extends Grammar
             $from['name'] => 'n',
         ];
 
+        $strict = $this->hasOuterJoins($query);
+        $usedVariables = ['n' => true];
+        $joinLabels = [];
+
         if ($from['alias'] !== null) {
             $map[$from['alias']] = 'n';
+            $usedVariables[$from['alias']] = true;
         }
 
-        foreach ($query->joins ?? [] as $join) {
-            $type = strtolower((string) $join->type);
-            if (! in_array($type, ['inner', 'cross'], true)) {
-                throw new RuntimeException("Unsupported join type for Neo4j Query Builder: {$join->type}");
-            }
-
-            if (! is_string($join->table)) {
-                throw new RuntimeException('Subquery and expression joins are not supported on Neo4j Query Builder.');
-            }
-
-            $table = $this->parseTableName($join->table);
-            $variable = $table['alias'] ?? $table['name'];
+        foreach ($this->joinEntries($query) as $entry) {
+            $table = $entry['table'];
+            $variable = $entry['variable'];
             $this->assertIdentifier($variable);
-            $map[$table['name']] = $variable;
 
-            if ($table['alias'] !== null) {
+            if (! $strict && ($joinLabels[$variable] ?? null) === $table['name']) {
+                // compileMatchPrefix() emits this pattern once and keeps every ON condition.
+                continue;
+            }
+
+            $this->assertJoinVariable($variable, $usedVariables, $map, $table, $from['alias'] !== null, $strict);
+            $usedVariables[$variable] = true;
+            $joinLabels[$variable] = $table['name'];
+
+            // As in SQL, the bare label names the unaliased join (or the unaliased
+            // from()) and an aliased join of the same label never takes it over.
+            $labelOwner = $map[$table['name']] ?? null;
+            if ($variable === $table['name'] || ($labelOwner !== 'n' && $labelOwner !== $table['name'])) {
+                $map[$table['name']] = $variable;
+            }
+
+            if ($table['alias'] !== null && ($map[$table['alias']] ?? null) !== 'n') {
                 $map[$table['alias']] = $variable;
             }
         }
@@ -338,16 +393,17 @@ final class Neo4jQueryGrammar extends Grammar
         $patterns = ['(n:'.$from['name'].')'];
         $seen = ['n' => true];
 
-        foreach ($query->joins ?? [] as $join) {
-            $table = $this->parseTableName($join->table);
-            $variable = $table['alias'] ?? $table['name'];
+        foreach ($this->joinEntries($query) as $entry) {
+            $variable = $entry['variable'];
 
+            // An identical join repeated on an inner-only query is emitted once;
+            // compileVariableMap() has already rejected every other collision.
             if (isset($seen[$variable])) {
                 continue;
             }
 
             $seen[$variable] = true;
-            $patterns[] = "({$variable}:{$table['name']})";
+            $patterns[] = "({$variable}:{$entry['table']['name']})";
         }
 
         return 'MATCH '.implode(', ', $patterns);
@@ -379,6 +435,183 @@ final class Neo4jQueryGrammar extends Grammar
             'in' => "{$left}<-{$rel}-{$related}",
             default => "{$left}-{$rel}-{$related}",
         };
+    }
+
+    /**
+     * Whether the query uses left/right (outer) joins that need OPTIONAL MATCH.
+     */
+    private function hasOuterJoins(Builder $query): bool
+    {
+        foreach ($this->joinEntries($query) as $entry) {
+            if ($entry['type'] === 'left' || $entry['type'] === 'right') {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Normalize Laravel join type strings to inner|cross|left|right.
+     *
+     * Any other type (full outer joins included) throws.
+     */
+    private function normalizeJoinType(string $type): string
+    {
+        $normalized = strtolower(trim($type));
+
+        return match ($normalized) {
+            'left', 'left outer' => 'left',
+            'right', 'right outer' => 'right',
+            'inner', 'cross' => $normalized,
+            'outer', 'full', 'full outer' => throw new RuntimeException(
+                "Unsupported join type for Neo4j Query Builder: {$normalized} (use leftJoin/rightJoin)."
+            ),
+            default => throw new RuntimeException("Unsupported join type for Neo4j Query Builder: {$type}"),
+        };
+    }
+
+    /**
+     * Compile left/right joins as sequential MATCH / OPTIONAL MATCH clauses.
+     *
+     * Join ON predicates stay with their OPTIONAL MATCH. Query WHERE clauses
+     * are applied after WITH so they follow SQL post-join filter semantics.
+     *
+     * @param  array<string, string>  $variables
+     */
+    private function compileOuterJoinMatchPrefix(Builder $query, array $variables): string
+    {
+        $entries = $this->joinEntries($query);
+        $rightJoins = array_values(array_filter(
+            $entries,
+            static fn (array $entry): bool => $entry['type'] === 'right',
+        ));
+
+        if (count($rightJoins) > 1) {
+            throw new RuntimeException('Multiple right joins are not supported on Neo4j Query Builder yet.');
+        }
+
+        if ($rightJoins !== [] && count($entries) > 1) {
+            throw new RuntimeException(
+                'rightJoin cannot be combined with other joins on Neo4j Query Builder yet.'
+            );
+        }
+
+        $cypher = $rightJoins !== []
+            ? $this->compileRightJoinMatchClauses($query, $rightJoins[0], $variables)
+            : $this->compileLeftJoinMatchClauses($query, $entries, $variables);
+
+        $queryWheres = $query->wheres ?? [];
+        if ($queryWheres === []) {
+            return $cypher;
+        }
+
+        // compileVariableMap() has already rejected duplicate join variables and
+        // the reserved "n", so every join adds exactly one new variable.
+        $cypher .= ' WITH '.implode(', ', ['n', ...array_column($entries, 'variable')]);
+        $where = $this->compileWhereExpression($queryWheres, $variables);
+
+        if ($where !== null) {
+            $cypher .= ' '.Query::new()->where($where)->build();
+        }
+
+        return $cypher;
+    }
+
+    /**
+     * from() required, left/inner joins as OPTIONAL MATCH / MATCH.
+     *
+     * @param  list<array{type: string, join: \Illuminate\Database\Query\JoinClause, table: array{name: string, alias: string|null}, variable: string}>  $entries
+     * @param  array<string, string>  $variables
+     */
+    private function compileLeftJoinMatchClauses(Builder $query, array $entries, array $variables): string
+    {
+        $from = $this->parseTableName($query->from);
+        $parts = ['MATCH (n:'.$from['name'].')'];
+        $boundVariables = ['n'];
+        $afterOptionalMatch = false;
+
+        foreach ($entries as $entry) {
+            $variable = $entry['variable'];
+            $type = $entry['type'];
+            $pattern = "({$variable}:{$entry['table']['name']})";
+
+            if ($type !== 'left' && $afterOptionalMatch) {
+                $parts[] = 'WITH '.implode(', ', $boundVariables);
+                $afterOptionalMatch = false;
+            }
+
+            $clause = $type === 'left'
+                ? 'OPTIONAL MATCH '.$pattern
+                : 'MATCH '.$pattern;
+
+            $onWhere = $this->compileWhereExpression($entry['join']->wheres ?? [], $variables);
+            if ($onWhere !== null) {
+                $clause .= ' '.Query::new()->where($onWhere)->build();
+            }
+
+            $parts[] = $clause;
+            $boundVariables[] = $variable;
+
+            if ($type === 'left') {
+                $afterOptionalMatch = true;
+            }
+        }
+
+        return implode(' ', $parts);
+    }
+
+    /**
+     * Single rightJoin only; from() is required (preserved as OPTIONAL MATCH n).
+     *
+     * @param  array{type: string, join: \Illuminate\Database\Query\JoinClause, table: array{name: string, alias: string|null}, variable: string}  $rightJoin
+     * @param  array<string, string>  $variables
+     */
+    private function compileRightJoinMatchClauses(Builder $query, array $rightJoin, array $variables): string
+    {
+        $from = $this->parseTableName($query->from);
+        $parts = ['MATCH ('.$rightJoin['variable'].':'.$rightJoin['table']['name'].')'];
+
+        $clause = 'OPTIONAL MATCH (n:'.$from['name'].')';
+        $onWhere = $this->compileWhereExpression($rightJoin['join']->wheres ?? [], $variables);
+        if ($onWhere !== null) {
+            $clause .= ' '.Query::new()->where($onWhere)->build();
+        }
+
+        $parts[] = $clause;
+
+        return implode(' ', $parts);
+    }
+
+    /**
+     * Each join validated and parsed once, in declaration order.
+     *
+     * The single place that checks join types and rejects subquery joins, shared
+     * by every join compile step so their rules and variable names cannot drift.
+     *
+     * @return list<array{type: string, join: \Illuminate\Database\Query\JoinClause, table: array{name: string, alias: string|null}, variable: string}>
+     */
+    private function joinEntries(Builder $query): array
+    {
+        $entries = [];
+
+        foreach ($query->joins ?? [] as $join) {
+            $type = $this->normalizeJoinType((string) $join->type);
+
+            if (! is_string($join->table)) {
+                throw new RuntimeException('Subquery and expression joins are not supported on Neo4j Query Builder.');
+            }
+
+            $table = $this->parseTableName($join->table);
+            $entries[] = [
+                'type' => $type,
+                'join' => $join,
+                'table' => $table,
+                'variable' => $table['alias'] ?? $table['name'],
+            ];
+        }
+
+        return $entries;
     }
 
     /**
@@ -420,7 +653,13 @@ final class Neo4jQueryGrammar extends Grammar
         $function = strtolower((string) $aggregate['function']);
         $this->assertIdentifier($function);
 
-        $argument = $this->compileAggregateArgument($function, $aggregate['columns'], (bool) $query->distinct, $variables);
+        $argument = $this->compileAggregateArgument(
+            $function,
+            $aggregate['columns'],
+            (bool) $query->distinct,
+            $variables,
+            $this->drivingNodeCanBeNull($query),
+        );
         $aggregateReturn = "{$function}({$argument}) AS aggregate";
 
         if (! empty($query->groups) || ! empty($query->havings)) {
@@ -448,8 +687,13 @@ final class Neo4jQueryGrammar extends Grammar
      * @param  array<int, mixed>  $columns
      * @param  array<string, string>  $variables
      */
-    private function compileAggregateArgument(string $function, array $columns, bool $distinct, array $variables = []): string
-    {
+    private function compileAggregateArgument(
+        string $function,
+        array $columns,
+        bool $distinct,
+        array $variables = [],
+        bool $drivingNodeCanBeNull = false,
+    ): string {
         $column = $columns[0] ?? '*';
 
         if ($this->isExpression($column)) {
@@ -458,16 +702,94 @@ final class Neo4jQueryGrammar extends Grammar
             if ($function !== 'count') {
                 throw new RuntimeException("Aggregate {$function}() requires a column on Neo4j Query Builder.");
             }
-            $argument = 'n';
+
+            // count(n) skips rows where the driving node is null. rightJoin
+            // preserves the other side, so unmatched rows must use count(*).
+            $argument = $drivingNodeCanBeNull ? '*' : 'n';
         } else {
             $argument = $this->compileColumn((string) $column, $variables)->toQuery();
         }
 
-        if ($distinct && $argument !== 'n') {
+        if ($distinct && $argument !== 'n' && $argument !== '*') {
             return 'DISTINCT '.$argument;
         }
 
         return $argument;
+    }
+
+    /**
+     * rightJoin binds from() with OPTIONAL MATCH, so n is null on unmatched rows.
+     */
+    private function drivingNodeCanBeNull(Builder $query): bool
+    {
+        foreach ($this->joinEntries($query) as $entry) {
+            if ($entry['type'] === 'right') {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Reject join variables Neo4j would reject or that would hide the driving node.
+     *
+     * A self-join needs an alias on at least one side, as in SQL. With an
+     * unaliased from() the bare label stays on n; with an unaliased join it moves
+     * to the join. Joining one label under two aliases throws when $strict (the
+     * query has an outer join); inner-only queries allow it.
+     *
+     * @param  array<string, true>  $usedVariables
+     * @param  array<string, string>  $map
+     * @param  array{name: string, alias: string|null}  $table
+     */
+    private function assertJoinVariable(
+        string $variable,
+        array $usedVariables,
+        array $map,
+        array $table,
+        bool $fromHasAlias,
+        bool $strict,
+    ): void {
+        if ($variable === 'n') {
+            throw new RuntimeException(
+                'Join alias "n" collides with the driving node variable. Choose a different alias.'
+            );
+        }
+
+        if (isset($usedVariables[$variable])) {
+            throw new RuntimeException(
+                "Join variable \"{$variable}\" is already used. Alias each join to a distinct Cypher variable."
+            );
+        }
+
+        $alias = $table['alias'];
+        if ($alias !== null && $alias !== $table['name'] && ($map[$alias] ?? null) === 'n') {
+            throw new RuntimeException(
+                "Join alias \"{$alias}\" collides with the from() label. Choose a different alias."
+            );
+        }
+
+        if (($map[$table['name']] ?? null) === 'n') {
+            $joinTakesLabel = $alias === null || $alias === $table['name'];
+
+            if ($joinTakesLabel && ! $fromHasAlias) {
+                throw new RuntimeException(
+                    "Joining \"{$table['name']}\" to itself needs an alias on one side, "
+                    ."for example from('{$table['name']} as u') or join('{$table['name']} as other', ...)."
+                );
+            }
+
+            return;
+        }
+
+        $existing = $map[$table['name']] ?? null;
+        $labelOwnedByUnaliasedJoin = $existing === $table['name'] || $variable === $table['name'];
+        if ($strict && is_string($existing) && $existing !== $variable && ! $labelOwnedByUnaliasedJoin) {
+            throw new RuntimeException(
+                "Label \"{$table['name']}\" is already joined as \"{$existing}\". A label can only map to one Cypher variable."
+            );
+        }
     }
 
     /**
@@ -671,6 +993,12 @@ final class Neo4jQueryGrammar extends Grammar
 
         $parts = [];
         foreach ($columns as $column) {
+            if ($column instanceof Neo4jSubquerySelect) {
+                $parts[] = $this->compileSubquerySelect($column, $variables);
+
+                continue;
+            }
+
             if ($this->isExpression($column)) {
                 $parts[] = $this->getValue($column);
 
@@ -742,10 +1070,18 @@ final class Neo4jQueryGrammar extends Grammar
                 $column = $this->getValue($order['column']);
             } else {
                 $columnName = (string) $order['column'];
-                // After WITH aliases (groupBy), order by the alias when present.
-                $column = ! empty($query->groups) && ! str_contains($columnName, '.')
-                    ? $this->propertyName($columnName)
-                    : $this->compileColumn($columnName, $variables)->toQuery();
+                $selectAlias = empty($query->groups) ? $this->selectListAlias($query, $columnName) : null;
+
+                if ($selectAlias !== null) {
+                    // A name returned by this query (withCount alias or `... as alias`)
+                    // is not a node property, so order by the returned alias.
+                    $column = $selectAlias;
+                } else {
+                    // After WITH aliases (groupBy), order by the alias when present.
+                    $column = ! empty($query->groups) && ! str_contains($columnName, '.')
+                        ? $this->propertyName($columnName)
+                        : $this->compileColumn($columnName, $variables)->toQuery();
+                }
             }
             $direction = strtolower((string) ($order['direction'] ?? 'asc')) === 'desc' ? 'DESC' : 'ASC';
             $parts[] = "{$column} {$direction}";
@@ -781,12 +1117,21 @@ final class Neo4jQueryGrammar extends Grammar
             throw new RuntimeException('exists() is not supported with whereVectorSimilarTo().');
         }
 
-        $variables = $this->compileVariableMap($query);
-        $cypher = $this->compileMatchPrefix($query);
-        $where = $this->compileWhereExpression($this->mergeJoinWheres($query), $variables);
+        if (! empty($query->joins) && $this->graphRelationships($query) !== []) {
+            throw new RuntimeException('matchRelationship() cannot be combined with join() on Neo4j Query Builder.');
+        }
 
-        if ($where !== null) {
-            $cypher .= ' '.Query::new()->where($where)->build();
+        $variables = $this->compileVariableMap($query);
+
+        if ($this->hasOuterJoins($query)) {
+            $cypher = $this->compileOuterJoinMatchPrefix($query, $variables);
+        } else {
+            $cypher = $this->compileMatchPrefix($query);
+            $where = $this->compileWhereExpression($this->mergeJoinWheres($query), $variables);
+
+            if ($where !== null) {
+                $cypher .= ' '.Query::new()->where($where)->build();
+            }
         }
 
         return $cypher.' RETURN true AS exists LIMIT 1';
@@ -1009,7 +1354,7 @@ final class Neo4jQueryGrammar extends Grammar
     {
         [$match, $subVariables] = $this->compileSubqueryMatch($query, $outerVariables);
         $cypher = $match;
-        $where = $this->compileWhereExpression($query->wheres ?? [], $subVariables);
+        $where = $this->compileWhereExpression($this->mergeJoinWheres($query), $subVariables);
 
         if ($where !== null) {
             $cypher .= ' '.Query::new()->where($where)->build();
@@ -1034,13 +1379,77 @@ final class Neo4jQueryGrammar extends Grammar
     private function compileExistsSubqueryBody(Builder $query, array $outerVariables): string
     {
         [$match, $subVariables] = $this->compileSubqueryMatch($query, $outerVariables);
-        $where = $this->compileWhereExpression($query->wheres ?? [], $subVariables);
+        $where = $this->compileWhereExpression($this->mergeJoinWheres($query), $subVariables);
 
         if ($where === null) {
             return $match;
         }
 
         return $match.' '.Query::new()->where($where)->build();
+    }
+
+    /**
+     * Compile a select-list subquery (withCount) as a Cypher COUNT { } subquery
+     * that can see the outer `n`.
+     *
+     * Only count(*) is supported; other aggregates (withSum, withMax, ...) would
+     * need a different Cypher shape and throw instead of compiling wrongly.
+     *
+     * @param  array<string, string>  $outerVariables
+     */
+    private function compileSubquerySelect(Neo4jSubquerySelect $select, array $outerVariables): string
+    {
+        $this->assertIdentifier($select->alias);
+
+        $columns = $select->query->columns ?? null;
+        $isCount = is_array($columns)
+            && count($columns) === 1
+            && $this->isExpression($columns[0])
+            && preg_match('/^count\(\s*\*\s*\)$/i', trim((string) $this->getValue($columns[0]))) === 1;
+
+        if (! $isCount) {
+            throw new RuntimeException(
+                'Only count(*) select subqueries (withCount) are supported on Neo4j Query Builder yet; '
+                .'withSum/withAvg/withMin/withMax/withExists are not.'
+            );
+        }
+
+        if (! empty($select->query->groups) || ! empty($select->query->havings) || ! empty($select->query->unions)
+            || $select->query->limit !== null || $select->query->offset !== null) {
+            throw new RuntimeException('withCount() subqueries cannot use groupBy, having, union, limit or offset on Neo4j Query Builder.');
+        }
+
+        return 'COUNT { '.$this->compileExistsSubqueryBody($select->query, $outerVariables).' } AS '.$select->alias;
+    }
+
+    /**
+     * The alias a select-list entry returns under, when $name is one of them.
+     */
+    private function selectListAlias(Builder $query, string $name): ?string
+    {
+        foreach ($query->columns ?? [] as $column) {
+            if ($column instanceof Neo4jSubquerySelect && $column->alias === $name) {
+                return $name;
+            }
+
+            if (is_string($column) && preg_match('/^(.+?)\s+as\s+(.+)$/i', $column, $matches) === 1
+                && trim($matches[2]) === $name) {
+                return $name;
+            }
+        }
+
+        return null;
+    }
+
+    private function hasSubquerySelect(Builder $query): bool
+    {
+        foreach ($query->columns ?? [] as $column) {
+            if ($column instanceof Neo4jSubquerySelect) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -1059,23 +1468,60 @@ final class Neo4jQueryGrammar extends Grammar
             $variable = $this->allocateSubqueryVariable($outerVariables);
         }
 
-        if (! empty($query->joins)) {
-            throw new RuntimeException('Joins inside subqueries are not supported on Neo4j Query Builder yet.');
-        }
-
         $subVariables = $outerVariables;
         $subVariables[''] = $variable;
-        $subVariables[$from['name']] = $variable;
 
         if ($from['alias'] !== null) {
             $subVariables[$from['alias']] = $variable;
+
+            // An aliased subquery table shadows its bare label, as in SQL. Laravel
+            // aliases a self-relation (laravel_reserved_N) and then refers to the
+            // outer table by its bare name, which must stay bound to the outer node.
+            if (! isset($outerVariables[$from['name']])) {
+                $subVariables[$from['name']] = $variable;
+            }
+        } else {
+            $subVariables[$from['name']] = $variable;
         }
 
-        return ['MATCH ('.$variable.':'.$from['name'].')', $subVariables];
+        $patterns = ['('.$variable.':'.$from['name'].')'];
+        $taken = array_values($outerVariables);
+        $taken[] = 'n';
+        $taken[] = $variable;
+
+        // Inner/cross joins (belongsToMany pivots, hasManyThrough) become extra
+        // patterns in the same MATCH; their ON conditions are merged into the WHERE.
+        foreach ($this->joinEntries($query) as $entry) {
+            if ($entry['type'] !== 'inner' && $entry['type'] !== 'cross') {
+                throw new RuntimeException('leftJoin()/rightJoin() inside subqueries is not supported on Neo4j Query Builder yet.');
+            }
+
+            $joinVariable = $entry['variable'];
+            $this->assertIdentifier($joinVariable);
+
+            if (in_array($joinVariable, $taken, true)) {
+                $joinVariable = $this->allocateSubqueryVariable($taken);
+            }
+
+            $taken[] = $joinVariable;
+            $patterns[] = '('.$joinVariable.':'.$entry['table']['name'].')';
+
+            if ($entry['table']['alias'] !== null) {
+                $subVariables[$entry['table']['alias']] = $joinVariable;
+
+                if (! isset($subVariables[$entry['table']['name']])) {
+                    $subVariables[$entry['table']['name']] = $joinVariable;
+                }
+            } else {
+                $subVariables[$entry['table']['name']] = $joinVariable;
+            }
+        }
+
+        return ['MATCH '.implode(', ', $patterns), $subVariables];
     }
 
     /**
-     * @param  array<string, string>  $outerVariables
+     * @param  array<array-key, string>  $outerVariables
      */
     private function allocateSubqueryVariable(array $outerVariables): string
     {

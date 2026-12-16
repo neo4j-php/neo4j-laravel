@@ -262,6 +262,118 @@ final class Neo4jEloquentTest extends TestCase
         self::assertSame(['admin'], $user->fresh()->roles->pluck('name')->all());
     }
 
+    public function testEloquentWithCountOnHasManyAndBelongsToMany(): void
+    {
+        $ada = User::create(['name' => 'Ada']);
+        $alan = User::create(['name' => 'Alan']);
+        $ada->posts()->create(['title' => 'First']);
+        $ada->posts()->create(['title' => 'Second']);
+        $admin = Role::create(['name' => 'admin']);
+        $editor = Role::create(['name' => 'editor']);
+        $ada->roles()->attach([$admin->id, $editor->id]);
+        $alan->roles()->attach($admin->id);
+
+        $counts = User::withCount(['posts', 'roles'])
+            ->orderBy('name')
+            ->get()
+            ->mapWithKeys(fn (User $user) => [$user->name => [$user->posts_count, $user->roles_count]])
+            ->all();
+
+        self::assertSame(['Ada' => [2, 2], 'Alan' => [0, 1]], $counts);
+
+        // Select-subquery binding and outer where binding must keep their order.
+        $constrained = User::withCount(['posts' => fn ($query) => $query->where('title', 'First')])
+            ->where('name', 'Ada')
+            ->firstOrFail();
+
+        self::assertSame(1, $constrained->posts_count);
+    }
+
+    public function testEloquentWithCountOrderingAndExistsKeepBindingsAligned(): void
+    {
+        $ada = User::create(['name' => 'Ada']);
+        $alan = User::create(['name' => 'Alan']);
+        User::create(['name' => 'Grace']);
+        $ada->posts()->create(['title' => 'First']);
+        $ada->posts()->create(['title' => 'Second']);
+        $alan->posts()->create(['title' => 'Only']);
+
+        // Counts are Grace 0, Alan 1, Ada 2; by name the order would be Ada, Alan, Grace,
+        // so this only passes if the count alias is really used for ordering.
+        $ordered = User::withCount('posts')
+            ->orderBy('posts_count')
+            ->orderBy('name')
+            ->get()
+            ->pluck('name')
+            ->all();
+
+        self::assertSame(['Grace', 'Alan', 'Ada'], $ordered);
+
+        // exists() with a select subquery must not shift its parameters: the count's
+        // title binding must not replace the name binding. withCount() does not filter
+        // rows, so Ada still exists even though she has no post titled "Only".
+        self::assertTrue(
+            User::withCount(['posts' => fn ($query) => $query->where('title', 'Only')])
+                ->where('name', 'Alan')
+                ->exists()
+        );
+        self::assertTrue(
+            User::withCount(['posts' => fn ($query) => $query->where('title', 'Only')])
+                ->where('name', 'Ada')
+                ->exists()
+        );
+        self::assertFalse(
+            User::withCount(['posts' => fn ($query) => $query->where('title', 'Only')])
+                ->where('name', 'Nobody')
+                ->exists()
+        );
+    }
+
+    public function testEloquentWithCountSurvivesCursorPaginationPastTheFirstPage(): void
+    {
+        $ada = User::create(['name' => 'Ada']);
+        $alan = User::create(['name' => 'Alan']);
+        User::create(['name' => 'Grace']);
+        $ada->posts()->create(['title' => 'First']);
+        $ada->posts()->create(['title' => 'Second']);
+
+        // Laravel reads the column list to find the cursor column on page 2+.
+        $first = User::withCount('posts')->orderBy('name')->orderBy('id')->cursorPaginate(2);
+
+        self::assertSame(['Ada', 'Alan'], collect($first->items())->pluck('name')->all());
+        self::assertSame(2, $first->items()[0]->posts_count);
+        self::assertTrue($first->hasMorePages());
+
+        $second = User::withCount('posts')
+            ->orderBy('name')
+            ->orderBy('id')
+            ->cursorPaginate(2, ['*'], 'cursor', $first->nextCursor());
+
+        self::assertSame(['Grace'], collect($second->items())->pluck('name')->all());
+        self::assertSame(0, $second->items()[0]->posts_count);
+        self::assertFalse($second->hasMorePages());
+    }
+
+    public function testEloquentWhereHasAndDoesntHaveOnBelongsToMany(): void
+    {
+        $ada = User::create(['name' => 'Ada']);
+        User::create(['name' => 'Alan']);
+        $admin = Role::create(['name' => 'admin']);
+        $editor = Role::create(['name' => 'editor']);
+        $ada->roles()->attach([$admin->id, $editor->id]);
+
+        self::assertSame(['Ada'], User::whereHas('roles')->pluck('name')->all());
+        self::assertSame(['Alan'], User::doesntHave('roles')->pluck('name')->all());
+        self::assertSame(
+            ['Ada'],
+            User::whereHas('roles', fn ($query) => $query->where('name', 'editor'))->pluck('name')->all()
+        );
+        self::assertSame(
+            [],
+            User::whereHas('roles', fn ($query) => $query->where('name', 'viewer'))->pluck('name')->all()
+        );
+    }
+
     public function testEloquentBelongsToManyRelationQueryConstraints(): void
     {
         $user = User::create(['name' => 'Ada']);
