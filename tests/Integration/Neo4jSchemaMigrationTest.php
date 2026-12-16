@@ -316,4 +316,29 @@ final class Neo4jSchemaMigrationTest extends TestCase
         self::assertSame(['2026_01_01_000000_create_users'], $repository->getRan());
         self::assertSame(1, $repository->getLastBatchNumber());
     }
+
+    /**
+     * Names of user constraints/indexes that target the given label.
+     *
+     * @return list<string>
+     */
+    private function schemaNamesForLabel(string $label): array
+    {
+        $connection = Schema::connection('neo4j')->getConnection();
+        $names = [];
+
+        // SHOW ... cannot take bindings, so the (test-controlled) label is embedded.
+        foreach ([
+            "SHOW CONSTRAINTS YIELD name, labelsOrTypes WHERE '{$label}' IN labelsOrTypes RETURN name AS name",
+            "SHOW INDEXES YIELD name, type, labelsOrTypes WHERE type <> 'LOOKUP' AND '{$label}' IN labelsOrTypes RETURN name AS name",
+        ] as $cypher) {
+            foreach ($connection->select($cypher) as $row) {
+                $names[] = (string) $row->name;
+            }
+        }
+
+        sort($names);
+
+        return $names;
+    }
 }
