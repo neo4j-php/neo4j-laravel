@@ -112,6 +112,32 @@ class LaravelNeo4jDecoratorsTest extends TestCase
         $this->assertInstanceOf(LaravelNeo4jSession::class, $session);
     }
 
+    public function test_driver_execute_query_dispatches_query_executed_and_closes_session(): void
+    {
+        $summary = null;
+        $result = new SummarizedResult($summary);
+        $cypher = 'MATCH (n:DecoratorDriver) RETURN n';
+        $params = ['id' => 1];
+
+        $innerSession = Mockery::mock(SessionInterface::class);
+        $innerSession->shouldReceive('executeQuery')
+            ->once()
+            ->with($cypher, $params)
+            ->andReturn($result);
+        $innerSession->shouldReceive('close')->once();
+
+        $innerDriver = Mockery::mock(DriverInterface::class);
+        $innerDriver->shouldReceive('createSession')->once()->with(null)->andReturn($innerSession);
+
+        $driver = new LaravelNeo4jDriver($innerDriver, $this->connection);
+        $actual = $driver->executeQuery($cypher, $params);
+
+        $this->assertSame($result, $actual);
+        $this->assertCount(1, $this->executed);
+        $this->assertSame($cypher, $this->executed[0]->sql);
+        $this->assertSame($params, $this->executed[0]->bindings);
+    }
+
     public function test_client_get_driver_returns_capturing_driver(): void
     {
         $innerDriver = Mockery::mock(DriverInterface::class);
